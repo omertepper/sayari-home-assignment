@@ -17,7 +17,7 @@ The spec lists message queues, event streams, and HTTP callbacks. The first choi
 
 **Why async messaging wins here:** almost every architectural problem identified in Part 1 traces back to the legacy sync-HTTP flow (orchestrator synchronously calls NLP, synchronously calls LLM, polls for completion). That pattern is exactly what we're replacing. Messaging gives us per-token work decomposition without the orchestrator managing N in-flight calls, crash recovery that doesn't require rebuilding in-flight state from scratch, natural backpressure bounded by OpenAI latency rather than the producer throttling itself, and replay for reprocessing after a bad prompt version.
 
-HTTP callbacks still have a role — e.g., client-facing "document processed" webhooks — but that's out of scope for this pipeline and not on the critical path.
+HTTP callbacks still have a role - e.g., client-facing "document processed" webhooks - but that's out of scope for this pipeline and not on the critical path.
 
 With the sync-vs-async choice made, the remaining question is which messaging technology. Four credible candidates:
 
@@ -48,7 +48,7 @@ Three reasons:
 
 The spec lists SQL, NoSQL, document stores, key-value, and blob + index. Ruling out the categories that don't fit this workload before the main comparison:
 
-- **Key-value (Redis, DynamoDB used as KV):** great for `get-by-token-id`, but the filter API (`?classification=PERSON&limit=50&offset=0`) needs secondary indexes across arbitrary fields. Pure KV forces us to either scan everything or maintain parallel indexes by hand in application code — wrong primitive for a query layer.
+- **Key-value (Redis, DynamoDB used as KV):** great for `get-by-token-id`, but the filter API (`?classification=PERSON&limit=50&offset=0`) needs secondary indexes across arbitrary fields. Pure KV forces us to either scan everything or maintain parallel indexes by hand in application code - wrong primitive for a query layer.
 - **Wide-column (Cassandra, DynamoDB in wide-column mode):** designed for very high write throughput and geo-replication at scale. Our workload is neither, and the lack of multi-row ACID transactions makes the run transition (`current_run_id` bump + dependent field resets) awkward. Optimizing for a scale profile that doesn't exist.
 - **Blob + external index (S3 + Elasticsearch / OpenSearch):** effectively what the legacy system was, with an index bolted on. Makes filtering work, but introduces two stores to keep in sync, no cross-store transactions, and a second operational surface for the same data. A single relational database subsumes both roles cleanly.
 
@@ -57,10 +57,10 @@ The credible finalists are **SQL** (represented by PostgreSQL) and a **document 
 | Dimension | PostgreSQL (chosen) | MongoDB |
 |---|---|---|
 | Fit for `documents` + `tokens` (1:N) | Foreign key + JOIN is purpose-built for this shape | Two viable shapes, neither great: embed (hits the 16 MB BSON limit on large docs), or reference across collections (loses the document-model advantage, and manual referential integrity) |
-| Query flexibility (filter by classification, page, offset) | Native SQL — arbitrary WHERE combinations, window functions, CTEs for ad-hoc ops | Indexes on arbitrary fields + aggregation pipeline; fine for known queries, more effort for ad-hoc |
+| Query flexibility (filter by classification, page, offset) | Native SQL - arbitrary WHERE combinations, window functions, CTEs for ad-hoc ops | Indexes on arbitrary fields + aggregation pipeline; fine for known queries, more effort for ad-hoc |
 | Idempotency primitive | `UNIQUE` constraint + `ON CONFLICT DO NOTHING/UPDATE` | Upsert on unique index |
-| Multi-row transaction (run transition) | Full ACID, native | Multi-doc transactions (4.0+) — work, but require a replica set, have a 60s default timeout, and cost throughput during the transaction |
-| Schema enforcement | Strong, at the DB layer | Opt-in `$jsonSchema` validation — weaker by default, drift-prone |
+| Multi-row transaction (run transition) | Full ACID, native | Multi-doc transactions (4.0+) - work, but require a replica set, have a 60s default timeout, and cost throughput during the transaction |
+| Schema enforcement | Strong, at the DB layer | Opt-in `$jsonSchema` validation - weaker by default, drift-prone |
 | Local dev weight | 1 container | 1 container |
 | Production path | RDS / Aurora | Atlas / DocumentDB |
 
@@ -68,15 +68,15 @@ The credible finalists are **SQL** (represented by PostgreSQL) and a **document 
 
 Three reasons dominate:
 
-1. **1:N fit.** The `documents` → `tokens` relationship is textbook relational. MongoDB offers two modelling choices and neither is attractive here: embedding tokens inside the manifest document hits the 16 MB BSON ceiling for large documents — which is exactly the size ceiling that broke the legacy blob-centric design we're replacing. Referencing tokens across collections loses Mongo's document-model advantage and forces us to maintain referential integrity ourselves. Postgres's foreign key + ON DELETE CASCADE + JOIN is purpose-built for this shape.
+1. **1:N fit.** The `documents` → `tokens` relationship is textbook relational. MongoDB offers two modelling choices and neither is attractive here: embedding tokens inside the manifest document hits the 16 MB BSON ceiling for large documents - which is exactly the size ceiling that broke the legacy blob-centric design we're replacing. Referencing tokens across collections loses Mongo's document-model advantage and forces us to maintain referential integrity ourselves. Postgres's foreign key + ON DELETE CASCADE + JOIN is purpose-built for this shape.
 
 2. **Transactional run transitions happen on every `POST /process`.** Atomically bumping `current_run_id`, clearing `total_tokens`, and resetting timestamps is one `BEGIN/COMMIT` in Postgres with obvious semantics. MongoDB supports multi-document transactions since 4.0, but they require a replica set even locally, have a 60-second default timeout, and carry a throughput penalty during the transaction window. For an operation on the hot path, the Postgres path is the less fragile one.
 
-3. **SQL composability for operations and debugging.** The production filter API (`?classification=PERSON&limit=50&offset=0`) is simple enough in either store. But the on-call and analytics queries that will show up over time — ad-hoc joins, window functions, CTEs for run-over-run comparisons — are materially cleaner in SQL. Mongo's aggregation pipeline works but is a second language to learn and reason about.
+3. **SQL composability for operations and debugging.** The production filter API (`?classification=PERSON&limit=50&offset=0`) is simple enough in either store. But the on-call and analytics queries that will show up over time - ad-hoc joins, window functions, CTEs for run-over-run comparisons - are materially cleaner in SQL. Mongo's aggregation pipeline works but is a second language to learn and reason about.
 
 Plus: schema enforcement. Postgres catches drift at the DB layer, which matters as the pipeline evolves (prompt versions, new fields on `tokens`). Mongo's `$jsonSchema` validation is opt-in and weaker by default.
 
-**Scale.** Volumes here (1 row per document, hundreds per document in `tokens`) are nowhere near either system's scale limits — neither would be pushed. The choice is driven by developer ergonomics and correctness primitives, not by scale.
+**Scale.** Volumes here (1 row per document, hundreds per document in `tokens`) are nowhere near either system's scale limits - neither would be pushed. The choice is driven by developer ergonomics and correctness primitives, not by scale.
 
 **Production HA.** Locally the POC is a single Postgres container. Production deploys to RDS (or Aurora) Multi-AZ. Failover is ~30–60s on RDS (faster on Aurora); the retry + circuit-breaker behavior in §2.8 turns this into a pause rather than a data-loss event, and the run-fencing mechanism (§2.4) protects against any stale writes a pre-failover worker might attempt on resume.
 
@@ -93,7 +93,7 @@ Plus: schema enforcement. Postgres catches drift at the DB layer, which matters 
 
 **Choice: docker-compose for the runtime, testcontainers for integration tests.**
 
-docker-compose stands up the whole stack (Kafka KRaft, PostgreSQL, and the four services) in one command; the stale-message demo runs against real Kafka and real Postgres. Integration tests use testcontainers for ephemeral Kafka/Postgres per suite, isolated from the long-running stack. No LocalStack, no cloud dependencies, no API keys required for infrastructure — only `OPENAI_API_KEY` for the LLM service itself.
+docker-compose stands up the whole stack (Kafka KRaft, PostgreSQL, and the four services) in one command; the stale-message demo runs against real Kafka and real Postgres. Integration tests use testcontainers for ephemeral Kafka/Postgres per suite, isolated from the long-running stack. No LocalStack, no cloud dependencies, no API keys required for infrastructure - only `OPENAI_API_KEY` for the LLM service itself.
 
 ---
 
@@ -101,7 +101,7 @@ docker-compose stands up the whole stack (Kafka KRaft, PostgreSQL, and the four 
 
 Two tables.
 
-### `documents` — per-document manifest
+### `documents` - per-document manifest
 
 ```sql
 CREATE TABLE documents (
@@ -119,9 +119,9 @@ CREATE TABLE documents (
 );
 ```
 
-Note: `classified_count` is deliberately **not** a column. It is derived on read from the `tokens` table — see §2.2 "Note on denormalization" below and §3.1 Decision 5 for the tradeoff analysis.
+Note: `classified_count` is deliberately **not** a column. It is derived on read from the `tokens` table - see §2.2 "Note on denormalization" below and §3.1 Decision 5 for the tradeoff analysis.
 
-### `tokens` — individual extracted entities
+### `tokens` - individual extracted entities
 
 ```sql
 CREATE TABLE tokens (
@@ -178,12 +178,12 @@ The `(document_id, run_id, llm_classification)` covering index makes this an ind
 
 - Token inserts are idempotent via `UNIQUE(document_id, run_id, start_char, end_char)` + `ON CONFLICT DO NOTHING`.
 - Classification UPDATE uses `WHERE token_id = :id AND llm_classification IS NULL` for first-writer-wins. Redeliveries update zero rows and are silently idempotent (§3.2 Scenario A).
-- Run fencing on every write via `AND run_id = :run_id` — stale consumers update zero rows.
+- Run fencing on every write via `AND run_id = :run_id` - stale consumers update zero rows.
 - Partition-by-`document_id` at the Kafka level keeps all classification updates for one document on the same consumer.
 
 **Ordering constraint inside the NLP service:** `total_tokens` is the atomic "NLP is done" signal and must be set **last**, after all tokens are inserted *and* all classification messages are published. If set earlier, the LLM service could compare the derived count against an in-flight total and mark the document `DONE` prematurely (§3.2 Scenario B).
 
-**Note on denormalization.** `classified_count` is **not** a column — it's derived on read via `COUNT(*) FILTER (...)`. Materializing it would save status-poll reads at the cost of one extra UPDATE per classification plus drift-reconciliation concerns; the write amplification isn't justified for this workload (see §3.1 Decision 5). `total_tokens` **is** a column because it's a state flag, not a count: its meaning is "NLP finished extraction," which a partial `COUNT(*)` during extraction cannot convey. The LLM service checks `total_tokens IS NOT NULL` to know whether the completion comparison is meaningful.
+**Note on denormalization.** `classified_count` is **not** a column - it's derived on read via `COUNT(*) FILTER (...)`. Materializing it would save status-poll reads at the cost of one extra UPDATE per classification plus drift-reconciliation concerns; the write amplification isn't justified for this workload (see §3.1 Decision 5). `total_tokens` **is** a column because it's a state flag, not a count: its meaning is "NLP finished extraction," which a partial `COUNT(*)` during extraction cannot convey. The LLM service checks `total_tokens IS NOT NULL` to know whether the completion comparison is meaningful.
 
 ---
 
@@ -256,9 +256,9 @@ flowchart LR
 
 | Component | Responsibility | State owned |
 |---|---|---|
-| API / Orchestrator | Accepts `POST /process`, generates `run_id`, bumps `current_run_id` on `documents`, publishes initial `ExtractionRequest`. Serves status and token queries. | None — stateless |
-| NLP Service | Consumes `extraction-requests`, validates run, runs spaCy, inserts tokens, publishes N `ClassificationRequest` messages | None — stateless |
-| LLM Service | Consumes `classification-requests`, validates run, calls OpenAI, updates token classifications, checks completion condition (`COUNT classified == total_tokens`) and marks document `DONE` when satisfied | None — stateless |
+| API / Orchestrator | Accepts `POST /process`, generates `run_id`, bumps `current_run_id` on `documents`, publishes initial `ExtractionRequest`. Serves status and token queries. | None - stateless |
+| NLP Service | Consumes `extraction-requests`, validates run, runs spaCy, inserts tokens, publishes N `ClassificationRequest` messages | None - stateless |
+| LLM Service | Consumes `classification-requests`, validates run, calls OpenAI, updates token classifications, checks completion condition (`COUNT classified == total_tokens`) and marks document `DONE` when satisfied | None - stateless |
 | PostgreSQL | Source of truth for document state, run identity, and token data | All persistent state |
 | Kafka | Transport for work distribution, partition-ordered per document | Message log (retention-based) |
 
@@ -289,7 +289,7 @@ class ClassificationRequest(BaseModel):
     published_at: datetime
 ```
 
-**Example — `ClassificationRequest`:**
+**Example - `ClassificationRequest`:**
 
 ```json
 {
@@ -318,11 +318,11 @@ GET    /documents/{id}/tokens             → paginated, filterable list
 GET    /documents/{id}/tokens.json        → legacy blob format (migration compat)
 ```
 
-**AuthN/AuthZ.** Out of scope for this design doc and the POC — the API is unauthenticated on `localhost`. In production this sits behind the existing edge auth (JWT / mTLS depending on environment), with `document_id` scoped to a tenant claim on every request. The storage model is tenant-agnostic today; adding `tenant_id` to `documents` and every index prefix is the natural extension.
+**AuthN/AuthZ.** Out of scope for this design doc and the POC - the API is unauthenticated on `localhost`. In production this sits behind the existing edge auth (JWT / mTLS depending on environment), with `document_id` scoped to a tenant claim on every request. The storage model is tenant-agnostic today; adding `tenant_id` to `documents` and every index prefix is the natural extension.
 
 ### Reliable Publishing: Transactional Outbox
 
-Every producer here (API → extraction-requests, NLP → classification-requests) faces the same dual-write problem: a DB commit and a Kafka publish that must either both happen or neither. Doing them in sequence has a failure window — commit succeeds, publish fails, the row claims work is scheduled but no message arrived. The inverse is worse: stale consumers act on work that was never authorized.
+Every producer here (API → extraction-requests, NLP → classification-requests) faces the same dual-write problem: a DB commit and a Kafka publish that must either both happen or neither. Doing them in sequence has a failure window - commit succeeds, publish fails, the row claims work is scheduled but no message arrived. The inverse is worse: stale consumers act on work that was never authorized.
 
 Resolution is the transactional outbox pattern:
 
@@ -338,7 +338,7 @@ Resolution is the transactional outbox pattern:
    );
    CREATE INDEX idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
    ```
-2. **Relay asynchronously.** A small relay polls unpublished rows (`SELECT ... FOR UPDATE SKIP LOCKED`), publishes to Kafka, stamps `published_at`. Retries are automatic — the row stays unpublished until a publish succeeds.
+2. **Relay asynchronously.** A small relay polls unpublished rows (`SELECT ... FOR UPDATE SKIP LOCKED`), publishes to Kafka, stamps `published_at`. Retries are automatic - the row stays unpublished until a publish succeeds.
 3. **Idempotency downstream.** Consumers are already idempotent (§2.2), so at-least-once publish causes no harm.
 
 This eliminates both orphaned-DB-state and phantom-message failure modes without needing a distributed transaction coordinator. The NLP service benefits most: its fan-out of N classification messages per document is exactly where partial publish failures are painful, and the outbox turns "publish 100 mid-crash" into "crash mid-insert, retry, all 100 land." For the POC the relay runs inline (publish immediately after commit), with the outbox rows serving as the recovery log; production uses a dedicated relay.
@@ -349,7 +349,7 @@ This eliminates both orphaned-DB-state and phantom-message failure modes without
 
 ### The Mechanism
 
-1. **Source of truth:** `documents.current_run_id` — a UUID on each document row.
+1. **Source of truth:** `documents.current_run_id` - a UUID on each document row.
 2. **Run creation:** every call to `POST /process` generates a fresh `run_id` and atomically updates the document:
    ```sql
    UPDATE documents
@@ -377,7 +377,7 @@ This eliminates both orphaned-DB-state and phantom-message failure modes without
            if current != msg.run_id:
                logger.info("dropping stale message", doc=msg.document_id,
                            msg_run=str(msg.run_id), current=str(current))
-               return  # ACK and drop — stale is not a failure
+               return  # ACK and drop - stale is not a failure
            # ... proceed with classification
    ```
 
@@ -493,9 +493,9 @@ Migrate from the blob-centric system without downtime or breaking existing consu
 
 ### Strategy: Dual-Write Gated by Feature Flag, Per-Document Opt-In
 
-**Phase 1 — Shadow mode (week 1).** Deploy the new pipeline alongside the existing one, gated on `NEW_PIPELINE_ENABLED=false`. In shadow mode the new pipeline receives a copy of incoming requests and writes only to Postgres; the legacy pipeline still serves all reads. Validates the new pipeline under real traffic with zero user impact.
+**Phase 1 - Shadow mode (week 1).** Deploy the new pipeline alongside the existing one, gated on `NEW_PIPELINE_ENABLED=false`. In shadow mode the new pipeline receives a copy of incoming requests and writes only to Postgres; the legacy pipeline still serves all reads. Validates the new pipeline under real traffic with zero user impact.
 
-**Phase 2 — Legacy-compatible read endpoint (week 2).** Expose `GET /documents/{id}/tokens.json` on the new API, which reconstructs the legacy blob format from Postgres:
+**Phase 2 - Legacy-compatible read endpoint (week 2).** Expose `GET /documents/{id}/tokens.json` on the new API, which reconstructs the legacy blob format from Postgres:
 
 ```python
 @app.get("/documents/{document_id}/tokens.json")
@@ -510,11 +510,11 @@ async def legacy_blob_format(document_id: str):
 
 Legacy consumers now read from the new API while the legacy pipeline still writes blobs. This is the decoupling point.
 
-**Phase 3 — Per-document routing (week 3).** A routing config (explicit allowlist or percentage flag) directs specific documents to the new pipeline. New documents default in; historical documents stay on legacy until explicitly migrated. Roll out 1% → 10% → 50% → 100% as confidence grows.
+**Phase 3 - Per-document routing (week 3).** A routing config (explicit allowlist or percentage flag) directs specific documents to the new pipeline. New documents default in; historical documents stay on legacy until explicitly migrated. Roll out 1% → 10% → 50% → 100% as confidence grows.
 
-**Phase 4 — Backfill (week 4+).** One-time job that reads legacy `tokens.json` blobs and inserts into Postgres with a sentinel `run_id = '00000000-...-000000000000'` marking them pre-migration.
+**Phase 4 - Backfill (week 4+).** One-time job that reads legacy `tokens.json` blobs and inserts into Postgres with a sentinel `run_id = '00000000-...-000000000000'` marking them pre-migration.
 
-**Phase 5 — Decommission.** Once all traffic is on the new pipeline, disable legacy writes. Blob deletion is a separate decision — some customers may have retention obligations that make the blobs the system of record for audit. The safe default is a cold-storage tier (S3 Glacier) with a separate retention policy governing eventual deletion. The compat endpoint stays indefinitely as an API contract.
+**Phase 5 - Decommission.** Once all traffic is on the new pipeline, disable legacy writes. Blob deletion is a separate decision - some customers may have retention obligations that make the blobs the system of record for audit. The safe default is a cold-storage tier (S3 Glacier) with a separate retention policy governing eventual deletion. The compat endpoint stays indefinitely as an API contract.
 
 ### Configuration Surface
 
@@ -530,7 +530,7 @@ Dual-write mode (`LEGACY_BLOB_WRITE_ENABLED = true`) is a safety net: during the
 
 ### Handling In-Flight Documents at Cutover
 
-Documents being processed on the legacy pipeline at cutover finish on the legacy pipeline — no mid-flight migration. Future requests for those same documents route through the new pipeline; run-fencing treats them as a fresh run.
+Documents being processed on the legacy pipeline at cutover finish on the legacy pipeline - no mid-flight migration. Future requests for those same documents route through the new pipeline; run-fencing treats them as a fresh run.
 
 ---
 
@@ -547,13 +547,13 @@ Aggregate metrics don't belong in Postgres (wrong schema shape for time-series),
 
 ### Stack: Prometheus + Grafana
 
-Prometheus and Grafana run as docker-compose services alongside Kafka and Postgres. Services expose `/metrics` via `prometheus-fastapi-instrumentator` + `prometheus_client`; Prometheus scrapes every 15s; Kafka lag comes from `kafka-exporter`. Grafana is provisioned-as-code (dashboards in `observability/grafana/dashboards/*.json`, loaded on container start). Production swaps in a managed offering (Amazon Managed Prometheus, Grafana Cloud, Datadog) — the instrumentation surface doesn't change.
+Prometheus and Grafana run as docker-compose services alongside Kafka and Postgres. Services expose `/metrics` via `prometheus-fastapi-instrumentator` + `prometheus_client`; Prometheus scrapes every 15s; Kafka lag comes from `kafka-exporter`. Grafana is provisioned-as-code (dashboards in `observability/grafana/dashboards/*.json`, loaded on container start). Production swaps in a managed offering (Amazon Managed Prometheus, Grafana Cloud, Datadog) - the instrumentation surface doesn't change.
 
 ### Metrics Exposed
 
 | Metric | Type | Labels | Purpose |
 |---|---|---|---|
-| `nlp_extraction_duration_seconds` | Histogram | — | P50/P95/P99 NLP latency |
+| `nlp_extraction_duration_seconds` | Histogram | - | P50/P95/P99 NLP latency |
 | `nlp_tokens_extracted_total` | Counter | `nlp_label` | Volume of entities extracted, broken down by spaCy label |
 | `llm_classification_duration_seconds` | Histogram | `model` | P50/P95/P99 LLM API call latency |
 | `llm_api_calls_total` | Counter | `model`, `status` | Success/failure rates |
@@ -571,9 +571,9 @@ Prometheus and Grafana run as docker-compose services alongside Kafka and Postgr
 
 Three dashboards cover the operational questions a human actually asks:
 
-1. **Pipeline Overview** — throughput (docs/min), end-to-end success rate, Kafka lag per topic, stale-message drop rate. One-screen "is the system healthy" view.
-2. **Per-Stage Breakdown** — side-by-side NLP and LLM latency histograms, queue depth per topic, tokens/sec per service. Directly answers *"we have no visibility into whether NLP or LLM is the bottleneck."*
-3. **LLM Operations & Cost** — API call volume, error-type breakdown, token consumption, running $/hour. Grafana budget alerts fire at a per-hour threshold.
+1. **Pipeline Overview** - throughput (docs/min), end-to-end success rate, Kafka lag per topic, stale-message drop rate. One-screen "is the system healthy" view.
+2. **Per-Stage Breakdown** - side-by-side NLP and LLM latency histograms, queue depth per topic, tokens/sec per service. Directly answers *"we have no visibility into whether NLP or LLM is the bottleneck."*
+3. **LLM Operations & Cost** - API call volume, error-type breakdown, token consumption, running $/hour. Grafana budget alerts fire at a per-hour threshold.
 
 ---
 
@@ -581,10 +581,10 @@ Three dashboards cover the operational questions a human actually asks:
 
 Three external dependencies can fail independently: Postgres, Kafka, and the OpenAI API. Each gets the same three-layer handling.
 
-**Layer 1 — Bounded retries with exponential backoff and jitter.** Transient errors (connection reset, 5xx, rate limit) retry up to N times with exponentially increasing delay (200ms → 400ms → 800ms → ...) plus random jitter to avoid thundering herds on shared recovery. Implemented via `tenacity` for the OpenAI client and the asyncpg connection pool's built-in reconnect, with matching config on the Kafka client.
+**Layer 1 - Bounded retries with exponential backoff and jitter.** Transient errors (connection reset, 5xx, rate limit) retry up to N times with exponentially increasing delay (200ms → 400ms → 800ms → ...) plus random jitter to avoid thundering herds on shared recovery. Implemented via `tenacity` for the OpenAI client and the asyncpg connection pool's built-in reconnect, with matching config on the Kafka client.
 
-**Layer 2 — Per-dependency circuit breaker.** After N consecutive failures (configurable per dependency — tighter for the DB, looser for the LLM) the breaker opens: new calls fail fast without hitting the dependency, and the consumer stops polling new messages for a cool-off window. This prevents a degraded downstream from turning into a thundering-herd retry storm when it recovers. Half-open probes test recovery with a single request before closing the breaker.
+**Layer 2 - Per-dependency circuit breaker.** After N consecutive failures (configurable per dependency - tighter for the DB, looser for the LLM) the breaker opens: new calls fail fast without hitting the dependency, and the consumer stops polling new messages for a cool-off window. This prevents a degraded downstream from turning into a thundering-herd retry storm when it recovers. Half-open probes test recovery with a single request before closing the breaker.
 
-**Layer 3 — Kafka as the durable buffer.** When a consumer's circuit breaker opens, it stops ack'ing messages. Kafka retains them (7-day retention) and redelivers once the consumer returns to healthy. This is what makes "pause, wait, resume" the correct behavior rather than "drop work on the floor" — the queue absorbs the backlog.
+**Layer 3 - Kafka as the durable buffer.** When a consumer's circuit breaker opens, it stops ack'ing messages. Kafka retains them (7-day retention) and redelivers once the consumer returns to healthy. This is what makes "pause, wait, resume" the correct behavior rather than "drop work on the floor" - the queue absorbs the backlog.
 
 The failure scenarios in §3.2 lean on this stack without re-deriving it.
