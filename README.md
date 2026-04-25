@@ -50,13 +50,10 @@ Design docs:
 ## Tests
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -e '.[dev]'
-python -m spacy download en_core_web_sm
-pytest tests/integration -x
+make test
 ```
 
-The integration suite uses `testcontainers` to bring up ephemeral Kafka and Postgres per session and mocks the OpenAI client — no real API calls, no `OPENAI_API_KEY` needed for tests. First run pulls images (~1–3 min); subsequent runs are under a minute.
+First run creates `.venv`, installs dev dependencies, and downloads the spaCy model — then runs pytest. Subsequent runs skip the setup and complete in under a minute. The integration suite uses `testcontainers` to bring up ephemeral Kafka and Postgres per session and mocks the OpenAI client — no real API calls, no `OPENAI_API_KEY` needed for tests. First-ever run also pulls testcontainer images (~1–3 min).
 
 ## Configuration
 

@@ -1,4 +1,6 @@
-.PHONY: env demo
+PYTHON ?= python3
+
+.PHONY: env demo test
 
 env:
 	docker compose up --build
@@ -35,3 +37,9 @@ demo:
 	  curl -fsS http://localhost:8080/documents/demo-$$size/status \
 	    | jq '{status, total_tokens, classified_count, durations}'; \
 	done
+
+test:
+	@test -d .venv || $(PYTHON) -m venv .venv
+	@.venv/bin/python -c "import pytest, testcontainers" 2>/dev/null || .venv/bin/pip install -q -e '.[dev]'
+	@.venv/bin/python -c "import spacy; spacy.load('en_core_web_sm')" 2>/dev/null || .venv/bin/python -m spacy download en_core_web_sm
+	.venv/bin/python -m pytest tests/integration -x -v
