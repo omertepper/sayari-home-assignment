@@ -22,13 +22,24 @@ demo:
 	    && echo "    submitted: demo-$$size" & \
 	done; wait
 	@echo ""
-	@echo "==> Polling until each document is DONE (90s budget each)..."
-	@for size in small medium large; do \
-	  for i in $$(seq 1 90); do \
-	    [ "$$(curl -fsS http://localhost:8080/documents/demo-$$size/status | jq -r .status)" = "DONE" ] && break; \
-	    sleep 1; \
+	@echo "==> Polling until all documents are DONE (5min budget)..."
+	@start=$$(date +%s); \
+	while true; do \
+	  elapsed=$$(($$(date +%s) - start)); \
+	  line=""; \
+	  all_done=1; \
+	  for size in small medium large; do \
+	    s=$$(curl -fsS http://localhost:8080/documents/demo-$$size/status 2>/dev/null || echo '{}'); \
+	    status=$$(echo "$$s" | jq -r '.status // "?"'); \
+	    cls=$$(echo "$$s" | jq -r '.classified_count // 0'); \
+	    tot=$$(echo "$$s" | jq -r '.total_tokens // "?"'); \
+	    line="$$line  demo-$$size: $$status ($$cls/$$tot)"; \
+	    [ "$$status" = "DONE" ] || all_done=0; \
 	  done; \
-	  echo "    demo-$$size: $$(curl -fsS http://localhost:8080/documents/demo-$$size/status | jq -r .status)"; \
+	  printf "    [+%3ds]%s\n" $$elapsed "$$line"; \
+	  [ $$all_done -eq 1 ] && break; \
+	  [ $$elapsed -ge 300 ] && { echo "    timeout"; break; }; \
+	  sleep 2; \
 	done
 	@echo ""
 	@echo "==> Final status:"

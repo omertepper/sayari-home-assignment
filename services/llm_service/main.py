@@ -1,7 +1,9 @@
 import asyncio
 import signal
+import time
+from datetime import datetime, timezone
 
-from confluent_kafka import Consumer, Producer
+from confluent_kafka import Consumer, Message, Producer, TopicPartition
 from pydantic import ValidationError
 
 from libs.shared.config import LlmSettings
@@ -16,14 +18,131 @@ from libs.shared.logging import configure_logging, get_logger
 from libs.shared.messages import ClassificationRequest
 from libs.shared.resilience import CircuitBreaker
 
-from services.llm_service.handler import handle
+from services.llm_service.handler import classify_only, persist_classifications
 from services.llm_service.openai_client import LlmClient
+
+
+log = get_logger("llm-service")
+
+
+async def _fill_batch(
+    consumer: AsyncConsumer,
+    producer: AsyncProducer,
+    settings: LlmSettings,
+) -> list[tuple[ClassificationRequest, Message]]:
+    """Block on the first message; then collect more until LLM_BATCH_SIZE or
+    LLM_BATCH_TIMEOUT_MS elapses. Schema-invalid messages go to DLQ + commit
+    inline (they never enter the returned batch).
+
+    Returns [] when the initial poll returns nothing — lets the main loop
+    re-check the stop flag without blocking forever.
+    """
+    batch: list[tuple[ClassificationRequest, Message]] = []
+
+    while not batch:
+        kmsg = await consumer.poll(1.0)
+        if kmsg is None:
+            return []
+        if kmsg.error():
+            log.warning("kafka error", error=str(kmsg.error()))
+            continue
+        try:
+            msg = ClassificationRequest.model_validate_json(kmsg.value())
+            batch.append((msg, kmsg))
+        except ValidationError as e:
+            log.error("schema validation failed; sending to DLQ", error=str(e))
+            await producer.produce(
+                "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
+            )
+            await consumer.commit(message=kmsg)
+
+    deadline = time.monotonic() + settings.llm_batch_timeout_ms / 1000.0
+    while len(batch) < settings.llm_batch_size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        kmsg = await consumer.poll(min(remaining, 0.1))
+        if kmsg is None:
+            continue
+        if kmsg.error():
+            continue
+        try:
+            msg = ClassificationRequest.model_validate_json(kmsg.value())
+            batch.append((msg, kmsg))
+        except ValidationError as e:
+            log.error("schema validation failed; sending to DLQ", error=str(e))
+            await producer.produce(
+                "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
+            )
+            await consumer.commit(message=kmsg)
+
+    return batch
+
+
+async def _process_batch(
+    batch: list[tuple[ClassificationRequest, Message]],
+    consumer: AsyncConsumer,
+    session_factory,
+    llm_client: LlmClient,
+) -> None:
+    """Read–process–commit-per-batch.
+
+    - Why batching: parallel I/O on OpenAI (asyncio.gather over classify_only),
+      one DB transaction per batch keeps the documents row single-writer per
+      document, one watermark commit per partition is the canonical Kafka
+      consumer pattern.
+    - Failure semantics: any error in classify or persist -> no commit ->
+      entire batch redelivers on the next poll. Idempotency (stale-drop +
+      WHERE llm_classification IS NULL + START_LLM_SQL llm_started_at IS NULL
+      predicate + DONE_TRANSITION_SQL status='CLASSIFYING' predicate) makes
+      duplicates safe no-ops.
+    - Tradeoff knobs: LLM_BATCH_SIZE controls fan-out; LLM_BATCH_TIMEOUT_MS
+      is the latency floor under sparse traffic.
+    """
+    if not batch:
+        return
+
+    # Captured before classify so llm_started_at reflects when LLM processing
+    # actually began for this batch — not the persist-transaction start time.
+    batch_started_at = datetime.now(timezone.utc)
+
+    outcomes = await asyncio.gather(
+        *(classify_only(msg, session_factory, llm_client) for msg, _ in batch)
+    )
+
+    classified: list[tuple[ClassificationRequest, dict]] = []
+    has_error = False
+    for (msg, _kmsg), outcome in zip(batch, outcomes):
+        if outcome["kind"] == "classified":
+            classified.append((msg, outcome["result"]))
+        elif outcome["kind"] == "error":
+            has_error = True
+        # stale: nothing to persist; covered by watermark commit if no errors.
+
+    if classified:
+        try:
+            await persist_classifications(
+                classified, session_factory, batch_started_at=batch_started_at
+            )
+        except Exception:
+            log.exception("persist failed; will redeliver entire batch")
+            return
+
+    if has_error:
+        return
+
+    watermarks: dict[tuple[str, int], int] = {}
+    for _, kmsg in batch:
+        key = (kmsg.topic(), kmsg.partition())
+        if kmsg.offset() > watermarks.get(key, -1):
+            watermarks[key] = kmsg.offset()
+    tps = [TopicPartition(t, p, off + 1) for (t, p), off in watermarks.items()]
+    await consumer.commit(offsets=tps)
 
 
 async def main() -> None:
     settings = LlmSettings()
     configure_logging(settings.log_level)
-    log = get_logger("llm-service")
 
     engine = make_engine(settings.database_url)
     session_factory = make_session_factory(engine)
@@ -48,7 +167,12 @@ async def main() -> None:
     consumer.subscribe(["classification-requests"])
     async_consumer = AsyncConsumer(consumer)
 
-    log.info("llm-service started", group_instance_id=settings.group_instance_id)
+    log.info(
+        "llm-service started",
+        group_instance_id=settings.group_instance_id,
+        batch_size=settings.llm_batch_size,
+        batch_timeout_ms=settings.llm_batch_timeout_ms,
+    )
 
     stopping = False
 
@@ -62,28 +186,9 @@ async def main() -> None:
 
     try:
         while not stopping:
-            kmsg = await async_consumer.poll(1.0)
-            if kmsg is None:
-                continue
-            if kmsg.error():
-                log.warning("kafka error", error=str(kmsg.error()))
-                continue
-            try:
-                msg = ClassificationRequest.model_validate_json(kmsg.value())
-            except ValidationError as e:
-                log.error("schema validation failed; sending to DLQ", error=str(e))
-                await producer.produce(
-                    "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
-                )
-                await async_consumer.commit(kmsg)
-                continue
-            try:
-                await handle(msg, session_factory, llm_client)
-                await async_consumer.commit(kmsg)
-            except Exception:
-                log.exception("handler failed; will redeliver")
-                # Don't commit — Kafka redelivers. Brief pause to avoid hot loop.
-                await asyncio.sleep(1.0)
+            batch = await _fill_batch(async_consumer, producer, settings)
+            if batch:
+                await _process_batch(batch, async_consumer, session_factory, llm_client)
     finally:
         await producer.stop()
         await async_consumer.close()

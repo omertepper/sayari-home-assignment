@@ -2,11 +2,15 @@ from sqlalchemy import text
 
 
 # §2.5 First-write llm_started_at: predicate keeps subsequent classifications
-# from rewriting the row (zero-row UPDATE) instead of relying on COALESCE.
+# from rewriting the row (zero-row UPDATE). The timestamp is passed in from
+# the consumer (captured before asyncio.gather over classify) rather than
+# NOW(), because START_LLM_SQL and DONE_TRANSITION_SQL share one transaction
+# in the batched consumer and PostgreSQL's NOW() returns transaction-start-
+# time — using NOW() for both would make llm_seconds = 0.
 START_LLM_SQL = text(
     """
     UPDATE documents
-       SET llm_started_at = NOW(),
+       SET llm_started_at = :started_at,
            updated_at = NOW()
      WHERE document_id = :id
        AND current_run_id = :rid

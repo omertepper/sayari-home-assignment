@@ -25,3 +25,5 @@ class NlpSettings(BaseAppSettings):
 class LlmSettings(BaseAppSettings):
     openai_api_key: str
     openai_model: str = "gpt-4o-mini"
+    llm_batch_size: int = 20
+    llm_batch_timeout_ms: int = 200

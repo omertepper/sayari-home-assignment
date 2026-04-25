@@ -1,7 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
-from confluent_kafka import Consumer, KafkaException, Message, Producer
+from confluent_kafka import Consumer, KafkaException, Message, Producer, TopicPartition
 
 
 def build_consumer_config(group_id: str, instance_id: str, bootstrap: str) -> dict:
@@ -52,8 +52,17 @@ class AsyncConsumer:
     async def poll(self, timeout: float = 1.0) -> Message | None:
         return await self._run(self._c.poll, timeout)
 
-    async def commit(self, message: Message) -> None:
-        await self._run(self._c.commit, message=message, asynchronous=False)
+    async def commit(
+        self,
+        message: Message | None = None,
+        offsets: list[TopicPartition] | None = None,
+    ) -> None:
+        if message is not None:
+            await self._run(self._c.commit, message=message, asynchronous=False)
+        elif offsets is not None:
+            await self._run(self._c.commit, offsets=offsets, asynchronous=False)
+        else:
+            raise ValueError("commit requires either message or offsets")
 
     async def close(self) -> None:
         await self._run(self._c.close)
