@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: env demo demo-stale demo-query demo-nlp-vs-llm test
+.PHONY: env demo demo-stale demo-query demo-nlp-vs-llm test zip
 
 env:
 	docker compose up --build
@@ -196,3 +196,13 @@ test:
 	@.venv/bin/python -c "import pytest, testcontainers" 2>/dev/null || .venv/bin/pip install -q -e '.[dev]'
 	@.venv/bin/python -c "import spacy; spacy.load('en_core_web_sm')" 2>/dev/null || .venv/bin/python -m spacy download en_core_web_sm
 	.venv/bin/python -m pytest tests/integration -x -v
+
+# Bundle the project for emailing. Uses git archive against HEAD, so the
+# zip contains exactly the tracked files — .env (with the API key), .venv,
+# .idea, __pycache__ etc. are all excluded automatically.
+zip:
+	@if [ -n "$$(git status --porcelain)" ]; then \
+	  echo "Warning: working tree has uncommitted changes; zip reflects HEAD only"; \
+	fi
+	@git archive --format=zip --prefix=sayari-home-assignment/ -o sayari-home-assignment.zip HEAD
+	@du -h sayari-home-assignment.zip
