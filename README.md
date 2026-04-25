@@ -5,9 +5,9 @@ A proof-of-concept of the architecture designed in [`docs/02-design.md`](docs/02
 ## Prerequisites
 
 - Docker and Docker Compose
+- `make`, `curl`, `jq` (for `make demo`)
 - An `OPENAI_API_KEY` (paid or free trial — `gpt-4o-mini` is cheap; the demo runs cost cents)
 - For tests: Python 3.12 and ~600 MB free disk for testcontainer images
-- For the demo script: `jq`, `curl`, and standard POSIX tools
 
 ## Quickstart
 
@@ -15,7 +15,7 @@ A proof-of-concept of the architecture designed in [`docs/02-design.md`](docs/02
 cp .env.example .env
 # Edit .env — set OPENAI_API_KEY=sk-...
 
-./start.sh    # equivalent: docker compose up --build
+make env      # equivalent: docker compose up --build
 
 # In another shell:
 curl -XPOST http://localhost:8080/process \
@@ -45,14 +45,7 @@ Design docs:
 
 ## Demo
 
-`./demo/demo.sh` walks six scenarios end-to-end against a running stack (`docker compose up` must already be up):
-
-- **Happy path** — full pipeline on a small document, ending in `status = DONE`.
-- **Progress visibility** — `classified_count / total_tokens` updates live during classification.
-- **Stale-message kill-and-restart** — kills `nlp-service` mid-run, re-`POST`s the same `document_id` to bump `current_run_id`, and shows the in-flight messages from the dead run get dropped by the run fence.
-- **Concurrent documents** — three documents in flight on the same stack don't interfere.
-- **Token query API** — pagination (`limit`, `offset`) and filtering (`classification`, `nlp_label`).
-- **NLP vs LLM disagreement** — surfaces a row where spaCy's `nlp_label` and the LLM's `llm_classification` disagree, illustrating the value of the second-opinion stage.
+`make demo` builds and starts the stack (detached), POSTs the three demo documents (`demo_documents/{small,medium,large}.txt`) in parallel, polls each until `DONE`, and prints the final status JSON. This exercises the happy path, concurrent processing, and progress tracking in one command. The remaining §4.6 scenarios (stale-message kill-and-restart, token-query filtering, NLP-vs-LLM disagreement) are demonstrable via the `curl` recipes in [Quickstart](#quickstart) and the API surface in `docs/02-design.md` §2.3.
 
 ## Tests
 
@@ -94,14 +87,14 @@ services/nlp_service/  Kafka consumer; loads spaCy en_core_web_sm at import;
 services/llm_service/  Kafka consumer; OpenAI gpt-4o-mini with JSON-schema
                        structured outputs; tenacity retry plus circuit breaker;
                        idempotent classification UPDATE; performs the
-                       'CLASSIFYING' → 'DONE' transition described in §2.5
-demo/                  Test documents and demo.sh covering the six scenarios above
-tests/integration/     testcontainers-based pytest suite (Phase 2a)
+                       'CLASSIFYING' -> 'DONE' transition described in §2.5
+demo_documents/        Test documents (small/medium/large) used by make demo
+tests/integration/     testcontainers-based pytest suite
 prompts/               Every prompt the agent received during this build —
                        agentic-proficiency deliverable
 docker-compose.yml     One Postgres, one Kafka (KRaft single broker),
                        and the three services
-start.sh               Thin wrapper around docker compose up --build
+Makefile               make env (run the stack); make demo (run + process all three documents)
 ```
 
 ## What's NOT in this POC
