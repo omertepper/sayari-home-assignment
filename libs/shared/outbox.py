@@ -1,11 +1,45 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from libs.shared.kafka import AsyncProducer
+from libs.shared.logging import get_logger
+
+
+log = get_logger("outbox")
+
+
+_INSERT_SQL = text(
+    "INSERT INTO outbox_events (topic, partition_key, payload) "
+    "VALUES (:topic, :pk, CAST(:payload AS JSONB)) RETURNING event_id"
+)
+
+
+_CLAIM_SQL = text(
+    """
+    SELECT event_id, topic, partition_key, payload
+      FROM outbox_events
+     WHERE published_at IS NULL
+       AND (claimed_at IS NULL OR claimed_at < :cutoff)
+     ORDER BY created_at
+     LIMIT :batch_size
+     FOR UPDATE SKIP LOCKED
+    """
+)
+
+
+_MARK_CLAIMED_SQL = text(
+    "UPDATE outbox_events SET claimed_at = :claimed_at WHERE event_id = ANY(:ids)"
+)
+
+
+_MARK_PUBLISHED_SQL = text(
+    "UPDATE outbox_events SET published_at = NOW() WHERE event_id = :event_id"
+)
 
 
 async def enqueue(
@@ -20,13 +54,17 @@ async def enqueue(
     """
     payload_json = payload if isinstance(payload, str) else json.dumps(payload)
     row = await session.execute(
-        text(
-            "INSERT INTO outbox_events (topic, partition_key, payload) "
-            "VALUES (:topic, :pk, CAST(:payload AS JSONB)) RETURNING event_id"
-        ),
+        _INSERT_SQL,
         {"topic": topic, "pk": partition_key, "payload": payload_json},
     )
     return row.scalar_one()
+
+
+async def _mark_published(session: AsyncSession, event_id: UUID) -> None:
+    """Wrapper around the published_at UPDATE so tests can monkeypatch the
+    publish-mark step independently to simulate a crash between produce and
+    mark."""
+    await session.execute(_MARK_PUBLISHED_SQL, {"event_id": event_id})
 
 
 async def relay_loop(
@@ -35,34 +73,53 @@ async def relay_loop(
     *,
     batch_size: int = 50,
     idle_sleep: float = 0.2,
+    stale_claim_seconds: float = 60.0,
 ) -> None:
-    """Polls outbox_events for unpublished rows, claims with FOR UPDATE SKIP LOCKED,
-    publishes to Kafka, stamps published_at. Runs forever until cancelled."""
-    select_sql = text(
-        "SELECT event_id, topic, partition_key, payload "
-        "FROM outbox_events "
-        "WHERE published_at IS NULL "
-        "ORDER BY created_at "
-        "LIMIT :batch_size "
-        "FOR UPDATE SKIP LOCKED"
-    )
-    update_sql = text(
-        "UPDATE outbox_events SET published_at = NOW() WHERE event_id = :event_id"
-    )
+    """Outbox relay split into three phases per row to keep DB lock windows
+    short and isolate broker latency from API outbox writes:
 
+      Phase A (one short tx): SELECT unclaimed-or-stale rows FOR UPDATE
+        SKIP LOCKED; stamp claimed_at on each; commit. The rows are now
+        reserved for this relay but no row locks are held.
+      Phase B (no tx): for each claimed row, await producer.produce(...).
+      Phase C (one tx per row): _mark_published stamps published_at = NOW().
+
+    If the relay crashes (or _mark_published raises) between phase B and C,
+    the row stays claimed but unpublished. After stale_claim_seconds elapses,
+    phase A picks it up again and re-publishes — at-least-once at the Kafka
+    layer, consumers handle duplicates via the existing idempotency
+    mechanisms (run-fence + WHERE-IS-NULL UPDATE predicates).
+    """
     while True:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_claim_seconds)
         async with session_factory() as session:
             async with session.begin():
-                result = await session.execute(select_sql, {"batch_size": batch_size})
+                result = await session.execute(
+                    _CLAIM_SQL, {"cutoff": cutoff, "batch_size": batch_size}
+                )
                 rows = result.all()
                 if not rows:
                     await asyncio.sleep(idle_sleep)
                     continue
-                for row in rows:
-                    payload_str = (
-                        row.payload
-                        if isinstance(row.payload, str)
-                        else json.dumps(row.payload)
-                    )
-                    await producer.produce(row.topic, row.partition_key, payload_str)
-                    await session.execute(update_sql, {"event_id": row.event_id})
+                await session.execute(
+                    _MARK_CLAIMED_SQL,
+                    {
+                        "claimed_at": datetime.now(timezone.utc),
+                        "ids": [row.event_id for row in rows],
+                    },
+                )
+
+        for row in rows:
+            payload_str = (
+                row.payload if isinstance(row.payload, str) else json.dumps(row.payload)
+            )
+            try:
+                await producer.produce(row.topic, row.partition_key, payload_str)
+                async with session_factory() as session:
+                    async with session.begin():
+                        await _mark_published(session, row.event_id)
+            except Exception:
+                log.exception(
+                    "outbox publish/mark failed; row will retry after stale-claim timeout",
+                    event_id=str(row.event_id),
+                )

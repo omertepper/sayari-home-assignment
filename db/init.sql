@@ -40,7 +40,13 @@ CREATE TABLE outbox_events (
     partition_key TEXT NOT NULL,
     payload       JSONB NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    claimed_at    TIMESTAMPTZ,
     published_at  TIMESTAMPTZ
 );
 
-CREATE INDEX idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
+-- claimed_at NULLS FIRST orders unclaimed rows ahead of claimed ones; the
+-- relay's SELECT scans them in that order with FOR UPDATE SKIP LOCKED, then
+-- falls through to claimed rows (only picked up if claimed_at < stale cutoff).
+CREATE INDEX idx_outbox_unpublished
+    ON outbox_events (claimed_at NULLS FIRST, created_at)
+    WHERE published_at IS NULL;
