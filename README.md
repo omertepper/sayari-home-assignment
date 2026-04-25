@@ -102,7 +102,7 @@ So an evaluator doesn't go looking for it:
 - **No alembic migrations.** The schema in `db/init.sql` is applied once by the Postgres entrypoint at first boot.
 - **No auth.** Out of scope per `docs/02-design.md` §2.3.
 - **No classification cache table.** Called out in `docs/03-tradeoffs.md` §3.1 Decision 2 as the obvious next iteration; the system prompt is short enough that OpenAI's prompt caching does not trigger.
-- **No DLQ consumer.** Schema-invalid messages land on `*-dlq` and accumulate; nothing reads them.
+- **No DLQ consumer.** Messages land on `*-dlq` (from schema validation failures or after `MAX_HANDLER_ATTEMPTS` persistent handler exceptions, default 5) and accumulate; nothing reads them. Inspection is a manual `kafka-console-consumer` job.
 - **No distributed tracing.** Flagged as future work in `docs/03-tradeoffs.md` §3.3.
 
 ## Prompts log

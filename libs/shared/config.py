@@ -12,6 +12,7 @@ class BaseAppSettings(BaseSettings):
     kafka_bootstrap: str = "kafka:9092"
     log_level: str = "INFO"
     group_instance_id: str
+    max_handler_attempts: int = 5
 
 
 class ApiSettings(BaseAppSettings):

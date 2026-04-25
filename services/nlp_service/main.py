@@ -53,6 +53,11 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _stop)
 
+    # Per-message inline retry: confluent-kafka's poll() advances the
+    # consumer's client-side position even without commit, so a no-commit
+    # error path doesn't redeliver inside a long-running consumer (only
+    # on restart/rebalance). We retry the same message in-place up to
+    # max_handler_attempts; persistent failure -> DLQ + commit + move on.
     try:
         while not stopping:
             kmsg = await async_consumer.poll(1.0)
@@ -68,16 +73,31 @@ async def main() -> None:
                 await producer.produce(
                     "extraction-requests-dlq", kmsg.key() or b"", kmsg.value()
                 )
-                await async_consumer.commit(kmsg)
+                await async_consumer.commit(message=kmsg)
                 continue
-            try:
-                await handle(msg, session_factory, producer)
-                await async_consumer.commit(kmsg)
-            except Exception:
-                log.exception("handler failed; will redeliver")
-                # Don't commit — Kafka will redeliver. Brief pause before next
-                # poll to avoid a hot retry loop on persistent failures.
-                await asyncio.sleep(1.0)
+
+            attempt = 0
+            while True:
+                try:
+                    await handle(msg, session_factory, producer)
+                    await async_consumer.commit(message=kmsg)
+                    break
+                except Exception:
+                    attempt += 1
+                    if attempt >= settings.max_handler_attempts:
+                        log.exception(
+                            "handler failed too many times; sending to DLQ",
+                            attempts=attempt,
+                        )
+                        await producer.produce(
+                            "extraction-requests-dlq",
+                            kmsg.key() or b"",
+                            kmsg.value(),
+                        )
+                        await async_consumer.commit(message=kmsg)
+                        break
+                    log.exception("handler failed; retrying", attempt=attempt)
+                    await asyncio.sleep(1.0)
     finally:
         relay_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

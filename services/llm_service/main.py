@@ -84,8 +84,9 @@ async def _process_batch(
     consumer: AsyncConsumer,
     session_factory,
     llm_client: LlmClient,
-) -> None:
-    """Read–process–commit-per-batch.
+) -> bool:
+    """Read–process–commit-per-batch. Returns True on success (offsets
+    committed), False on failure (caller manages retry counter / DLQ).
 
     - Why batching: parallel I/O on OpenAI (asyncio.gather over classify_only),
       one DB transaction per batch keeps the documents row single-writer per
@@ -100,7 +101,7 @@ async def _process_batch(
       is the latency floor under sparse traffic.
     """
     if not batch:
-        return
+        return True
 
     # Captured before classify so llm_started_at reflects when LLM processing
     # actually began for this batch — not the persist-transaction start time.
@@ -126,11 +127,32 @@ async def _process_batch(
             )
         except Exception:
             log.exception("persist failed; will redeliver entire batch")
-            return
+            return False
 
     if has_error:
-        return
+        return False
 
+    watermarks: dict[tuple[str, int], int] = {}
+    for _, kmsg in batch:
+        key = (kmsg.topic(), kmsg.partition())
+        if kmsg.offset() > watermarks.get(key, -1):
+            watermarks[key] = kmsg.offset()
+    tps = [TopicPartition(t, p, off + 1) for (t, p), off in watermarks.items()]
+    await consumer.commit(offsets=tps)
+    return True
+
+
+async def _dlq_and_commit_batch(
+    batch: list[tuple[ClassificationRequest, Message]],
+    consumer: AsyncConsumer,
+    producer: AsyncProducer,
+) -> None:
+    """Publish every batch message to the DLQ topic and commit the watermark
+    so the consumer makes progress past the poison batch."""
+    for _, kmsg in batch:
+        await producer.produce(
+            "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
+        )
     watermarks: dict[tuple[str, int], int] = {}
     for _, kmsg in batch:
         key = (kmsg.topic(), kmsg.partition())
@@ -184,11 +206,36 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _stop)
 
+    # Inline batch retry: confluent-kafka's poll() advances client-side
+    # position even without commit, so a long-running consumer never sees
+    # redelivery without an explicit seek. We retry the same batch in-place
+    # up to max_handler_attempts; persistent failure -> DLQ every message in
+    # the batch + commit watermark + move on. Per the spec's simpler option:
+    # any one offset crossing the threshold takes the whole batch to DLQ.
     try:
         while not stopping:
             batch = await _fill_batch(async_consumer, producer, settings)
-            if batch:
-                await _process_batch(batch, async_consumer, session_factory, llm_client)
+            if not batch:
+                continue
+
+            attempt = 0
+            while True:
+                success = await _process_batch(
+                    batch, async_consumer, session_factory, llm_client
+                )
+                if success:
+                    break
+                attempt += 1
+                if attempt >= settings.max_handler_attempts:
+                    log.error(
+                        "batch failed too many times; sending all to DLQ",
+                        batch_size=len(batch),
+                        attempts=attempt,
+                    )
+                    await _dlq_and_commit_batch(batch, async_consumer, producer)
+                    break
+                log.warning("batch failed; retrying", attempt=attempt)
+                await asyncio.sleep(1.0)
     finally:
         await producer.stop()
         await async_consumer.close()
