@@ -3,56 +3,18 @@ import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from libs.shared.db import get_current_run_id
 from libs.shared.kafka import AsyncProducer
 from libs.shared.logging import bind_contextvars, get_logger
 from libs.shared.messages import ClassificationRequest, ExtractionRequest
 from libs.shared.outbox import enqueue
-from libs.shared.db import get_current_run_id
-
 from services.nlp_service.extractor import extract
-
-
-_INSERT_TOKEN_SQL = text(
-    """
-    INSERT INTO tokens (
-        token_id, document_id, run_id, text, nlp_label,
-        start_char, end_char, sentence, created_at
-    )
-    VALUES (
-        :token_id, :document_id, :run_id, :text, :nlp_label,
-        :start_char, :end_char, :sentence, :created_at
-    )
-    ON CONFLICT (document_id, run_id, start_char, end_char) DO NOTHING
-    """
-)
-
-_SELECT_TOKENS_SQL = text(
-    """
-    SELECT token_id, text, nlp_label, start_char, end_char, sentence
-      FROM tokens
-     WHERE document_id = :document_id AND run_id = :run_id
-     ORDER BY start_char
-    """
-)
-
-# total_tokens IS NULL makes this idempotent on Kafka redelivery: a re-run of
-# the same handle() will skip the UPDATE if total_tokens was already set by the
-# previous attempt. A fresh POST /process resets total_tokens to NULL via the
-# API's run-bump UPSERT, so this predicate doesn't block legitimate new runs.
-_FINALIZE_DOCUMENT_SQL = text(
-    """
-    UPDATE documents
-       SET total_tokens  = :n,
-           nlp_ended_at  = NOW(),
-           status        = 'CLASSIFYING',
-           updated_at    = NOW()
-     WHERE document_id     = :document_id
-       AND current_run_id  = :run_id
-       AND total_tokens IS NULL
-    """
+from services.nlp_service.queries import (
+    FINALIZE_DOCUMENT_SQL,
+    INSERT_TOKEN_SQL,
+    SELECT_TOKENS_SQL,
 )
 
 
@@ -90,7 +52,7 @@ async def handle(
             now = datetime.now(timezone.utc)
             for ent in entities:
                 await session.execute(
-                    _INSERT_TOKEN_SQL,
+                    INSERT_TOKEN_SQL,
                     {
                         "token_id": uuid4(),
                         "document_id": msg.document_id,
@@ -108,7 +70,7 @@ async def handle(
             # return token_ids for already-present rows from a prior redelivery,
             # so we always SELECT to get the authoritative ids.
             result = await session.execute(
-                _SELECT_TOKENS_SQL,
+                SELECT_TOKENS_SQL,
                 {"document_id": msg.document_id, "run_id": msg.run_id},
             )
             rows = result.all()
@@ -136,7 +98,7 @@ async def handle(
             # UPDATE shares this transaction with all enqueue() calls, both the
             # outbox rows and total_tokens become visible atomically.
             await session.execute(
-                _FINALIZE_DOCUMENT_SQL,
+                FINALIZE_DOCUMENT_SQL,
                 {
                     "n": len(rows),
                     "document_id": msg.document_id,

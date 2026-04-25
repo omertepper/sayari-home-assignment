@@ -1,4 +1,3 @@
-from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -6,7 +5,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.shared.logging import bind_contextvars
+from services.api.helpers import seconds_between, to_iso
 from services.api.orchestrator import ProcessRequest, ProcessResponse, handle_process
+from services.api.queries import (
+    STATUS_SQL,
+    list_tokens_count_sql,
+    list_tokens_select_sql,
+)
 
 router = APIRouter()
 
@@ -14,28 +19,6 @@ router = APIRouter()
 async def get_session(request: Request) -> AsyncSession:
     async with request.app.state.session_factory() as session:
         yield session
-
-
-_STATUS_SQL = text(
-    """
-    SELECT d.document_id, d.status, d.total_tokens,
-           COUNT(t.*) FILTER (WHERE t.llm_classification IS NOT NULL) AS classified_count,
-           d.nlp_started_at, d.nlp_ended_at, d.llm_started_at, d.llm_ended_at
-      FROM documents d
-      LEFT JOIN tokens t ON t.document_id = d.document_id AND t.run_id = d.current_run_id
-     WHERE d.document_id = :id
-     GROUP BY d.document_id
-    """
-)
-
-def _seconds_between(start: datetime | None, end: datetime | None) -> float | None:
-    if start is None or end is None:
-        return None
-    return round((end - start).total_seconds(), 3)
-
-
-def _iso(ts: datetime | None) -> str | None:
-    return ts.isoformat() if ts is not None else None
 
 
 @router.post("/process", response_model=ProcessResponse)
@@ -49,13 +32,9 @@ async def process(body: ProcessRequest, session: AsyncSession = Depends(get_sess
 @router.get("/documents/{document_id}/status")
 async def get_status(document_id: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     bind_contextvars(document_id=document_id)
-    row = (await session.execute(_STATUS_SQL, {"id": document_id})).mappings().first()
+    row = (await session.execute(STATUS_SQL, {"id": document_id})).mappings().first()
     if row is None:
         raise HTTPException(status_code=404, detail="document not found")
-
-    nlp_seconds = _seconds_between(row["nlp_started_at"], row["nlp_ended_at"])
-    llm_seconds = _seconds_between(row["llm_started_at"], row["llm_ended_at"])
-    total_seconds = _seconds_between(row["nlp_started_at"], row["llm_ended_at"])
 
     return {
         "document_id": row["document_id"],
@@ -63,15 +42,15 @@ async def get_status(document_id: str, session: AsyncSession = Depends(get_sessi
         "total_tokens": row["total_tokens"],
         "classified_count": row["classified_count"],
         "durations": {
-            "nlp_seconds": nlp_seconds,
-            "llm_seconds": llm_seconds,
-            "total_seconds": total_seconds,
+            "nlp_seconds": seconds_between(row["nlp_started_at"], row["nlp_ended_at"]),
+            "llm_seconds": seconds_between(row["llm_started_at"], row["llm_ended_at"]),
+            "total_seconds": seconds_between(row["nlp_started_at"], row["llm_ended_at"]),
         },
         "timestamps": {
-            "nlp_started_at": _iso(row["nlp_started_at"]),
-            "nlp_ended_at": _iso(row["nlp_ended_at"]),
-            "llm_started_at": _iso(row["llm_started_at"]),
-            "llm_ended_at": _iso(row["llm_ended_at"]),
+            "nlp_started_at": to_iso(row["nlp_started_at"]),
+            "nlp_ended_at": to_iso(row["nlp_ended_at"]),
+            "llm_started_at": to_iso(row["llm_started_at"]),
+            "llm_ended_at": to_iso(row["llm_ended_at"]),
         },
     }
 
@@ -96,17 +75,10 @@ async def list_tokens(
         params["nlp_label"] = nlp_label
     where_sql = " AND ".join(where)
 
-    total = await session.scalar(
-        text(f"SELECT COUNT(*) FROM tokens WHERE {where_sql}"), params
-    )
+    total = await session.scalar(list_tokens_count_sql(where_sql), params)
     rows = (
         await session.execute(
-            text(
-                f"SELECT token_id, document_id, run_id, text, nlp_label, start_char, end_char, "
-                f"sentence, llm_classification, llm_confidence, llm_reasoning, classified_at, created_at "
-                f"FROM tokens WHERE {where_sql} "
-                f"ORDER BY start_char ASC, token_id ASC LIMIT :limit OFFSET :offset"
-            ),
+            list_tokens_select_sql(where_sql),
             {**params, "limit": limit, "offset": offset},
         )
     ).mappings().all()
@@ -116,8 +88,8 @@ async def list_tokens(
         item = dict(r)
         item["token_id"] = str(item["token_id"])
         item["run_id"] = str(item["run_id"])
-        item["classified_at"] = _iso(item["classified_at"])
-        item["created_at"] = _iso(item["created_at"])
+        item["classified_at"] = to_iso(item["classified_at"])
+        item["created_at"] = to_iso(item["created_at"])
         items.append(item)
 
     return {"items": items, "total": total or 0, "limit": limit, "offset": offset}
