@@ -107,6 +107,9 @@ async def _process_batch(
     # actually began for this batch — not the persist-transaction start time.
     batch_started_at = datetime.now(timezone.utc)
 
+    # IMPORTANT: classify_only must NOT call bind_contextvars — context vars
+    # set in one gathered coroutine bleed into all the others (asyncio.gather
+    # doesn't isolate contexts). Pass document_id/run_id as explicit log kwargs.
     outcomes = await asyncio.gather(
         *(classify_only(msg, session_factory, llm_client) for msg, _ in batch)
     )

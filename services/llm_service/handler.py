@@ -5,7 +5,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from libs.shared.db import get_current_run_id
-from libs.shared.logging import bind_contextvars, get_logger
+from libs.shared.logging import get_logger
 from libs.shared.messages import ClassificationRequest
 from services.llm_service.openai_client import LlmClient
 from services.llm_service.prompts import INPUT_USD_PER_1K, OUTPUT_USD_PER_1K
@@ -30,17 +30,21 @@ async def classify_only(
       - {"kind": "stale"}
       - {"kind": "classified", "result": {...}}
       - {"kind": "error", "exc": Exception}
-    """
-    bind_contextvars(document_id=msg.document_id, run_id=str(msg.run_id))
 
+    No bind_contextvars: this function is invoked from asyncio.gather in
+    _process_batch; contextvars set here would bleed across the parallel
+    tasks and break log correlation. document_id/run_id are passed as
+    explicit kwargs to every log call instead.
+    """
     async with session_factory() as session:
         async with session.begin():
             current_run_id = await get_current_run_id(session, msg.document_id)
     if current_run_id != msg.run_id:
         log.info(
             "stale message dropped",
+            document_id=msg.document_id,
+            run_id=str(msg.run_id),
             expected_run_id=str(current_run_id) if current_run_id else None,
-            msg_run_id=str(msg.run_id),
         )
         return {"kind": "stale"}
 
@@ -48,7 +52,13 @@ async def classify_only(
     try:
         result = await llm_client.classify(msg.text, msg.sentence, msg.nlp_label)
     except Exception as e:
-        log.error("classification error", error_type=type(e).__name__, error=str(e))
+        log.error(
+            "classification error",
+            document_id=msg.document_id,
+            run_id=str(msg.run_id),
+            error_type=type(e).__name__,
+            error=str(e),
+        )
         return {"kind": "error", "exc": e}
 
     duration_ms = int((time.monotonic() - started) * 1000)
@@ -58,6 +68,8 @@ async def classify_only(
     )
     log.info(
         "classification call",
+        document_id=msg.document_id,
+        run_id=str(msg.run_id),
         model=llm_client.model,
         duration_ms=duration_ms,
         input_tokens=result["input_tokens"],
