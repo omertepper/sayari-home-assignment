@@ -1,22 +1,16 @@
 import asyncio
-import signal
 import time
 from datetime import datetime, timezone
 
-from confluent_kafka import Consumer, Message, Producer, TopicPartition
+from confluent_kafka import Message, TopicPartition
 from pydantic import ValidationError
 
 from libs.shared.config import LlmSettings
-from libs.shared.db import make_engine, make_session_factory
-from libs.shared.kafka import (
-    AsyncConsumer,
-    AsyncProducer,
-    build_consumer_config,
-    build_producer_config,
-)
-from libs.shared.logging import configure_logging, get_logger
+from libs.shared.kafka import AsyncConsumer, AsyncProducer
+from libs.shared.logging import get_logger
 from libs.shared.messages import ClassificationRequest
 from libs.shared.resilience import CircuitBreaker, process_with_retry
+from libs.shared.runtime import consumer_runtime
 
 from services.llm_service.handler import classify_only, persist_classifications
 from services.llm_service.openai_client import LlmClient
@@ -171,75 +165,49 @@ async def _dlq_and_commit_batch(
     await consumer.commit(offsets=_compute_watermark_tps(batch))
 
 
-async def main() -> None:
-    settings = LlmSettings()
-    configure_logging(settings.log_level)
-
-    engine = make_engine(settings.database_url)
-    session_factory = make_session_factory(engine)
-
+def _build_llm_client(settings: LlmSettings) -> LlmClient:
     # §2.8: looser thresholds for the LLM than the DB.
     breaker = CircuitBreaker(failure_threshold=10, reset_timeout_seconds=30)
-    llm_client = LlmClient(
+    return LlmClient(
         api_key=settings.openai_api_key,
         model=settings.openai_model,
         breaker=breaker,
     )
 
-    # Producer is for DLQ-only direct publishes; llm-service has no outbox.
-    producer = AsyncProducer(Producer(build_producer_config(settings.kafka_bootstrap)))
-    await producer.start()
 
-    consumer = Consumer(
-        build_consumer_config(
-            "llm-service", settings.group_instance_id, settings.kafka_bootstrap
+async def main() -> None:
+    settings = LlmSettings()
+    log = get_logger("llm-service")
+    llm_client = _build_llm_client(settings)
+
+    async with consumer_runtime(
+        settings,
+        group_id="llm-service",
+        topics=[TOPIC],
+        spawn_relay=False,
+    ) as rt:
+        log.info(
+            "llm-service started",
+            group_instance_id=settings.group_instance_id,
+            batch_size=settings.llm_batch_size,
+            batch_timeout_ms=settings.llm_batch_timeout_ms,
         )
-    )
-    consumer.subscribe([TOPIC])
-    async_consumer = AsyncConsumer(consumer)
 
-    log.info(
-        "llm-service started",
-        group_instance_id=settings.group_instance_id,
-        batch_size=settings.llm_batch_size,
-        batch_timeout_ms=settings.llm_batch_timeout_ms,
-    )
-
-    stopping = False
-
-    def _stop(*_):
-        nonlocal stopping
-        stopping = True
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _stop)
-
-    # Inline batch retry via process_with_retry: confluent-kafka's poll()
-    # advances client-side position even without commit, so a long-running
-    # consumer never sees redelivery without an explicit seek. The helper
-    # retries _process_batch up to max_handler_attempts; persistent failure ->
-    # _dlq_and_commit_batch publishes every message in the batch to the DLQ
-    # and commits the watermark.
-    try:
-        while not stopping:
-            batch = await _fill_batch(async_consumer, producer, settings)
+        while not rt.stopping.is_set():
+            batch = await _fill_batch(rt.consumer, rt.producer, settings)
             if not batch:
                 continue
+
             await process_with_retry(
-                process=lambda: _process_batch(
-                    batch, async_consumer, session_factory, llm_client
+                process=lambda b=batch: _process_batch(
+                    b, rt.consumer, rt.session_factory, llm_client
                 ),
-                on_dlq=lambda: _dlq_and_commit_batch(
-                    batch, async_consumer, producer
+                on_dlq=lambda b=batch: _dlq_and_commit_batch(
+                    b, rt.consumer, rt.producer
                 ),
                 max_attempts=settings.max_handler_attempts,
                 label="batch",
             )
-    finally:
-        await producer.stop()
-        await async_consumer.close()
-        await engine.dispose()
 
 
 if __name__ == "__main__":
