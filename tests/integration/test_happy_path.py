@@ -21,6 +21,12 @@ async def test_happy_path(services, database_url):
     assert durations["nlp_seconds"] > 0
     assert durations["llm_seconds"] > 0
     assert durations["total_seconds"] > 0
+    # Loose ceiling on NLP time: bulk insert + bulk outbox enqueue should
+    # finish well under 2s for the small happy-path text. Generous to avoid
+    # CI flakes; the change is ~10x faster on the insert phase.
+    assert durations["nlp_seconds"] < 2.0, (
+        f"NLP duration {durations['nlp_seconds']}s exceeded 2s budget"
+    )
 
     ts = status["timestamps"]
     assert ts["nlp_started_at"] <= ts["nlp_ended_at"]

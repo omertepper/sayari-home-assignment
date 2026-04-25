@@ -19,6 +19,14 @@ _INSERT_SQL = text(
 )
 
 
+# No RETURNING: executemany + RETURNING is awkward across drivers, and
+# bulk callers don't need the event_ids back.
+_BULK_INSERT_SQL = text(
+    "INSERT INTO outbox_events (topic, partition_key, payload) "
+    "VALUES (:topic, :pk, CAST(:payload AS JSONB))"
+)
+
+
 _CLAIM_SQL = text(
     """
     SELECT event_id, topic, partition_key, payload
@@ -58,6 +66,29 @@ async def enqueue(
         {"topic": topic, "pk": partition_key, "payload": payload_json},
     )
     return row.scalar_one()
+
+
+async def enqueue_many(
+    session: AsyncSession,
+    rows: list[tuple[str, str, dict | str]],
+) -> None:
+    """Bulk-insert N outbox rows in one executemany. Caller commits.
+
+    Each tuple is (topic, partition_key, payload). Use this instead of a loop
+    over enqueue() for fan-out paths (e.g. the NLP service publishing one
+    classification per token) — one round-trip vs N.
+    """
+    if not rows:
+        return
+    params = [
+        {
+            "topic": topic,
+            "pk": pk,
+            "payload": payload if isinstance(payload, str) else json.dumps(payload),
+        }
+        for topic, pk, payload in rows
+    ]
+    await session.execute(_BULK_INSERT_SQL, params)
 
 
 async def _mark_published(session: AsyncSession, event_id: UUID) -> None:
@@ -109,17 +140,40 @@ async def relay_loop(
                     },
                 )
 
-        for row in rows:
+        # Phase B (no tx): parallel produce — librdkafka serializes per
+        # partition_key internally, so this is safe and dramatically faster
+        # than awaiting acks one at a time.
+        async def _produce_one(row):
             payload_str = (
                 row.payload if isinstance(row.payload, str) else json.dumps(row.payload)
             )
+            await producer.produce(row.topic, row.partition_key, payload_str)
+            return row.event_id
+
+        results = await asyncio.gather(
+            *(_produce_one(row) for row in rows),
+            return_exceptions=True,
+        )
+        successful_ids: list = []
+        for row, result in zip(rows, results):
+            if isinstance(result, Exception):
+                log.error(
+                    "outbox publish failed; row will retry after stale-claim timeout",
+                    event_id=str(row.event_id),
+                    error=str(result),
+                )
+            else:
+                successful_ids.append(result)
+
+        # Phase C (one tx for the whole batch — Issue 2 spec allowed
+        # "per row, or batched"; batched saves N-1 commit round-trips).
+        if successful_ids:
             try:
-                await producer.produce(row.topic, row.partition_key, payload_str)
                 async with session_factory() as session:
                     async with session.begin():
-                        await _mark_published(session, row.event_id)
+                        for event_id in successful_ids:
+                            await _mark_published(session, event_id)
             except Exception:
                 log.exception(
-                    "outbox publish/mark failed; row will retry after stale-claim timeout",
-                    event_id=str(row.event_id),
+                    "outbox mark failed; rows will retry after stale-claim timeout",
                 )

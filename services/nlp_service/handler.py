@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from libs.shared.kafka import AsyncProducer
 from libs.shared.logging import bind_contextvars, get_logger
 from libs.shared.messages import ClassificationRequest, ExtractionRequest
-from libs.shared.outbox import enqueue
+from libs.shared.outbox import enqueue_many
 from services.nlp_service.extractor import extract
 from services.nlp_service.queries import (
     FINALIZE_DOCUMENT_SQL,
@@ -73,20 +73,23 @@ async def handle(
                 return True
 
             now = datetime.now(timezone.utc)
-            for ent in entities:
+            if entities:
                 await session.execute(
                     INSERT_TOKEN_SQL,
-                    {
-                        "token_id": uuid4(),
-                        "document_id": msg.document_id,
-                        "run_id": msg.run_id,
-                        "text": ent["text"],
-                        "nlp_label": ent["nlp_label"],
-                        "start_char": ent["start_char"],
-                        "end_char": ent["end_char"],
-                        "sentence": ent["sentence"],
-                        "created_at": now,
-                    },
+                    [
+                        {
+                            "token_id": uuid4(),
+                            "document_id": msg.document_id,
+                            "run_id": msg.run_id,
+                            "text": ent["text"],
+                            "nlp_label": ent["nlp_label"],
+                            "start_char": ent["start_char"],
+                            "end_char": ent["end_char"],
+                            "sentence": ent["sentence"],
+                            "created_at": now,
+                        }
+                        for ent in entities
+                    ],
                 )
 
             # Re-read the canonical token rows: ON CONFLICT DO NOTHING does not
@@ -98,21 +101,27 @@ async def handle(
             )
             rows = result.all()
 
-            for row in rows:
-                payload = ClassificationRequest(
-                    document_id=msg.document_id,
-                    run_id=msg.run_id,
-                    token_id=row.token_id,
-                    text=row.text,
-                    nlp_label=row.nlp_label,
-                    sentence=row.sentence or "",
-                    start_char=row.start_char,
-                    end_char=row.end_char,
-                    published_at=now,
-                ).model_dump(mode="json")
-                await enqueue(
-                    session, "classification-requests", msg.document_id, payload
-                )
+            await enqueue_many(
+                session,
+                [
+                    (
+                        "classification-requests",
+                        msg.document_id,
+                        ClassificationRequest(
+                            document_id=msg.document_id,
+                            run_id=msg.run_id,
+                            token_id=row.token_id,
+                            text=row.text,
+                            nlp_label=row.nlp_label,
+                            sentence=row.sentence or "",
+                            start_char=row.start_char,
+                            end_char=row.end_char,
+                            published_at=now,
+                        ).model_dump(mode="json"),
+                    )
+                    for row in rows
+                ],
+            )
 
             # LAST in the transaction: the §3.2 Scenario B ordering invariant.
             await session.execute(
