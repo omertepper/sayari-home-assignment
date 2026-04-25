@@ -9,7 +9,6 @@ from services.llm_service.openai_client import LlmClient
 from services.llm_service.prompts import INPUT_USD_PER_1K, OUTPUT_USD_PER_1K
 from services.llm_service.queries import (
     DONE_TRANSITION_SQL,
-    SELECT_TOTAL_TOKENS_SQL,
     START_LLM_SQL,
     UPDATE_TOKEN_SQL,
 )
@@ -84,14 +83,17 @@ async def handle(
                 log.info("duplicate redelivery, no-op", token_id=str(msg.token_id))
                 return True
 
-            done_result = await session.execute(
-                DONE_TRANSITION_SQL,
-                {"id": msg.document_id, "rid": msg.run_id},
-            )
-            if done_result.rowcount == 1:
-                total = await session.scalar(
-                    SELECT_TOTAL_TOKENS_SQL, {"id": msg.document_id}
+            done_row = (
+                await session.execute(
+                    DONE_TRANSITION_SQL,
+                    {"id": msg.document_id, "rid": msg.run_id},
                 )
-                log.info("done transition", total_tokens=total)
+            ).first()
+            if done_row is not None:
+                log.info(
+                    "done transition",
+                    total_tokens=done_row.total_tokens,
+                    llm_ended_at=str(done_row.llm_ended_at),
+                )
 
     return True

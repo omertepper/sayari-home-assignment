@@ -22,6 +22,7 @@ async def lifespan(app: FastAPI):
     session_factory = make_session_factory(engine)
     producer = AsyncProducer(Producer(build_producer_config(settings.kafka_bootstrap)))
     await producer.start()
+    # shared outbox table; FOR UPDATE SKIP LOCKED makes concurrent relays safe.
     relay_task = asyncio.create_task(relay_loop(session_factory, producer))
 
     app.state.engine = engine

@@ -1,14 +1,16 @@
 from sqlalchemy import text
 
 
-# §2.5 First-write llm_started_at via COALESCE.
+# §2.5 First-write llm_started_at: predicate keeps subsequent classifications
+# from rewriting the row (zero-row UPDATE) instead of relying on COALESCE.
 START_LLM_SQL = text(
     """
     UPDATE documents
-       SET llm_started_at = COALESCE(llm_started_at, NOW()),
+       SET llm_started_at = NOW(),
            updated_at = NOW()
      WHERE document_id = :id
        AND current_run_id = :rid
+       AND llm_started_at IS NULL
     """
 )
 
@@ -29,7 +31,8 @@ UPDATE_TOKEN_SQL = text(
 )
 
 
-# §2.5 DONE transition (verbatim). status='CLASSIFYING' makes this at-most-once-per-run.
+# §2.5 DONE transition. status='CLASSIFYING' makes this at-most-once-per-run.
+# RETURNING avoids a follow-up SELECT for the log line.
 DONE_TRANSITION_SQL = text(
     """
     UPDATE documents d
@@ -46,10 +49,6 @@ DONE_TRANSITION_SQL = text(
                 AND t.run_id             = d.current_run_id
                 AND t.llm_classification IS NOT NULL
            )
+    RETURNING total_tokens, llm_ended_at
     """
-)
-
-
-SELECT_TOTAL_TOKENS_SQL = text(
-    "SELECT total_tokens FROM documents WHERE document_id = :id"
 )
