@@ -45,7 +45,13 @@ Design docs:
 
 ## Demo
 
-`make demo` builds and starts the stack (detached), POSTs the three demo documents (`demo_documents/{small,medium,large}.txt`) in parallel, polls each until `DONE`, and prints the final status JSON. This exercises the happy path, concurrent processing, and progress tracking in one command. The remaining §4.6 scenarios (stale-message kill-and-restart, token-query filtering, NLP-vs-LLM disagreement) are demonstrable via the `curl` recipes in [Quickstart](#quickstart) and the API surface in `docs/02-design.md` §2.3.
+`make demo` builds and starts the stack (detached), POSTs the three demo documents (`demo_documents/{small,medium,large}.txt`) in parallel, polls each until `DONE`, and prints the final status JSON. Exercises §4.6 happy path, concurrent processing, and progress visibility in one command.
+
+`make demo-stale` exercises run-fencing. Submits Run #1 with `large.txt`, waits for extraction to start, stops `llm-service` mid-flight, submits Run #2 (which bumps `current_run_id`), restarts `llm-service`, then greps the resulting `stale message dropped` log lines from `llm-service`. The reviewer sees the new run reach `DONE` while Run #1's leftover classification messages are silently fence-dropped.
+
+`make demo-query` exercises the `GET /documents/{id}/tokens` filter API. Processes `small.txt`, then runs a sequence of queries (all tokens, by `classification=PERSON|COMPANY|DATE`, by `nlp_label=ORG`, paginated `limit`+`offset`) and pretty-prints each result. Shows that NLP and LLM labels are queryable independently and that pagination metadata is honoured.
+
+`make demo-nlp-vs-llm` exercises the side-by-side comparison. Processes `small.txt`, prints every token as `text | nlp_label | llm_classification`, then prints disagreements only. Closes with a short note explaining which disagreements are naming-only (`ORG`↔`COMPANY`, `GPE`↔`ADDRESS`) and which are genuine semantic corrections by the LLM.
 
 ## Tests
 
