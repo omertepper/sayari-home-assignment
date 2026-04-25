@@ -40,14 +40,24 @@ UPSERT_SQL = text(
 )
 
 
+# Scoping the result to the current run keeps pagination coherent across
+# re-runs of the same document. The :id parameter shared with where_sql
+# already carries document_id, so the subquery doesn't need a new bind.
+_RUN_SCOPE_PREDICATE = (
+    "run_id = (SELECT current_run_id FROM documents WHERE document_id = :id)"
+)
+
+
 def list_tokens_count_sql(where_sql: str) -> TextClause:
-    return text(f"SELECT COUNT(*) FROM tokens WHERE {where_sql}")
+    return text(
+        f"SELECT COUNT(*) FROM tokens WHERE {where_sql} AND {_RUN_SCOPE_PREDICATE}"
+    )
 
 
 def list_tokens_select_sql(where_sql: str) -> TextClause:
     return text(
         f"SELECT token_id, document_id, run_id, text, nlp_label, start_char, end_char, "
         f"sentence, llm_classification, llm_confidence, llm_reasoning, classified_at, created_at "
-        f"FROM tokens WHERE {where_sql} "
+        f"FROM tokens WHERE {where_sql} AND {_RUN_SCOPE_PREDICATE} "
         f"ORDER BY start_char ASC, token_id ASC LIMIT :limit OFFSET :offset"
     )
