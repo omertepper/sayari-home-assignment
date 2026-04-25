@@ -7,12 +7,10 @@ from __future__ import annotations
 import asyncio
 import time as time_module
 
-import asyncpg
-
-from tests.integration._helpers import asyncpg_url, poll_status
+from tests.integration._helpers import poll_status
 
 
-async def test_old_run_tokens_not_persisted(services, monkeypatch, database_url):
+async def test_old_run_tokens_not_persisted(services, monkeypatch, db_conn):
     # Slow spaCy extraction enough to widen the race window: Run #1's NLP
     # gets through tx 1 (fence pass), then waits in spaCy while Run #2's API
     # UPSERT bumps current_run_id. Tx 2's re-check then drops Run #1.
@@ -37,20 +35,16 @@ async def test_old_run_tokens_not_persisted(services, monkeypatch, database_url)
 
     await poll_status(services, doc_id, timeout=30.0)
 
-    conn = await asyncpg.connect(asyncpg_url(database_url))
-    try:
-        current_run_id = await conn.fetchval(
-            "SELECT current_run_id FROM documents WHERE document_id = $1",
-            doc_id,
-        )
-        leaked = await conn.fetchval(
-            "SELECT COUNT(*) FROM tokens WHERE document_id = $1 AND run_id != $2",
-            doc_id,
-            current_run_id,
-        )
-        assert leaked == 0, (
-            f"expected no orphaned-run tokens once current run is DONE; "
-            f"found {leaked} tokens with run_id != {current_run_id}"
-        )
-    finally:
-        await conn.close()
+    current_run_id = await db_conn.fetchval(
+        "SELECT current_run_id FROM documents WHERE document_id = $1",
+        doc_id,
+    )
+    leaked = await db_conn.fetchval(
+        "SELECT COUNT(*) FROM tokens WHERE document_id = $1 AND run_id != $2",
+        doc_id,
+        current_run_id,
+    )
+    assert leaked == 0, (
+        f"expected no orphaned-run tokens once current run is DONE; "
+        f"found {leaked} tokens with run_id != {current_run_id}"
+    )

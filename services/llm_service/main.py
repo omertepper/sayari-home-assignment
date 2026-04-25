@@ -25,6 +25,23 @@ from services.llm_service.openai_client import LlmClient
 log = get_logger("llm-service")
 
 
+TOPIC = "classification-requests"
+DLQ_TOPIC = "classification-requests-dlq"
+
+
+def _compute_watermark_tps(
+    batch: list[tuple[ClassificationRequest, Message]],
+) -> list[TopicPartition]:
+    """Highest offset+1 per (topic, partition) across the batch — the standard
+    Kafka watermark commit shape."""
+    watermarks: dict[tuple[str, int], int] = {}
+    for _, kmsg in batch:
+        key = (kmsg.topic(), kmsg.partition())
+        if kmsg.offset() > watermarks.get(key, -1):
+            watermarks[key] = kmsg.offset()
+    return [TopicPartition(t, p, off + 1) for (t, p), off in watermarks.items()]
+
+
 async def _fill_batch(
     consumer: AsyncConsumer,
     producer: AsyncProducer,
@@ -52,7 +69,7 @@ async def _fill_batch(
         except ValidationError as e:
             log.error("schema validation failed; sending to DLQ", error=str(e))
             await producer.produce(
-                "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
+                DLQ_TOPIC, kmsg.key() or b"", kmsg.value()
             )
             await consumer.commit(message=kmsg)
 
@@ -72,7 +89,7 @@ async def _fill_batch(
         except ValidationError as e:
             log.error("schema validation failed; sending to DLQ", error=str(e))
             await producer.produce(
-                "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
+                DLQ_TOPIC, kmsg.key() or b"", kmsg.value()
             )
             await consumer.commit(message=kmsg)
 
@@ -135,13 +152,7 @@ async def _process_batch(
     if has_error:
         return False
 
-    watermarks: dict[tuple[str, int], int] = {}
-    for _, kmsg in batch:
-        key = (kmsg.topic(), kmsg.partition())
-        if kmsg.offset() > watermarks.get(key, -1):
-            watermarks[key] = kmsg.offset()
-    tps = [TopicPartition(t, p, off + 1) for (t, p), off in watermarks.items()]
-    await consumer.commit(offsets=tps)
+    await consumer.commit(offsets=_compute_watermark_tps(batch))
     return True
 
 
@@ -153,16 +164,8 @@ async def _dlq_and_commit_batch(
     """Publish every batch message to the DLQ topic and commit the watermark
     so the consumer makes progress past the poison batch."""
     for _, kmsg in batch:
-        await producer.produce(
-            "classification-requests-dlq", kmsg.key() or b"", kmsg.value()
-        )
-    watermarks: dict[tuple[str, int], int] = {}
-    for _, kmsg in batch:
-        key = (kmsg.topic(), kmsg.partition())
-        if kmsg.offset() > watermarks.get(key, -1):
-            watermarks[key] = kmsg.offset()
-    tps = [TopicPartition(t, p, off + 1) for (t, p), off in watermarks.items()]
-    await consumer.commit(offsets=tps)
+        await producer.produce(DLQ_TOPIC, kmsg.key() or b"", kmsg.value())
+    await consumer.commit(offsets=_compute_watermark_tps(batch))
 
 
 async def main() -> None:
@@ -189,7 +192,7 @@ async def main() -> None:
             "llm-service", settings.group_instance_id, settings.kafka_bootstrap
         )
     )
-    consumer.subscribe(["classification-requests"])
+    consumer.subscribe([TOPIC])
     async_consumer = AsyncConsumer(consumer)
 
     log.info(

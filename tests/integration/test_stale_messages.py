@@ -5,9 +5,7 @@ import time
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-import asyncpg
-
-from tests.integration._helpers import asyncpg_url, poll_status
+from tests.integration._helpers import poll_status
 
 
 _TEXT = "Apple Inc. and Bob Jones met in Berlin on March 5, 2026."
@@ -29,7 +27,7 @@ async def _wait_extracted(client, doc_id: str, *, timeout: float = 30.0) -> None
     raise AssertionError(f"extraction did not complete for {doc_id}")
 
 
-async def test_stale_message_dropped(services, kafka_producer, database_url):
+async def test_stale_message_dropped(services, kafka_producer, db_conn):
     doc_id = "t-stale"
 
     # Run #1: kick off processing and let extraction finish before we hijack.
@@ -44,20 +42,16 @@ async def test_stale_message_dropped(services, kafka_producer, database_url):
     run_id_2 = UUID(r2.json()["run_id"])
     assert run_id_2 != run_id_1
 
-    conn = await asyncpg.connect(asyncpg_url(database_url))
-    try:
-        for _ in range(50):
-            cur = await conn.fetchval(
-                "SELECT current_run_id FROM documents WHERE document_id = $1", doc_id
-            )
-            if cur == run_id_2:
-                break
-            await asyncio.sleep(0.05)
-        assert cur == run_id_2
+    for _ in range(50):
+        cur = await db_conn.fetchval(
+            "SELECT current_run_id FROM documents WHERE document_id = $1", doc_id
+        )
+        if cur == run_id_2:
+            break
+        await asyncio.sleep(0.05)
+    assert cur == run_id_2
 
-        before = await conn.fetchval(_CLASSIFIED_COUNT_SQL, doc_id, run_id_1)
-    finally:
-        await conn.close()
+    before = await db_conn.fetchval(_CLASSIFIED_COUNT_SQL, doc_id, run_id_1)
 
     # Hand-craft a ClassificationRequest tagged with the OLD run_id.
     payload = {
@@ -81,11 +75,7 @@ async def test_stale_message_dropped(services, kafka_producer, database_url):
     # Give the llm consumer time to pick it up and drop it.
     await asyncio.sleep(3.0)
 
-    conn = await asyncpg.connect(asyncpg_url(database_url))
-    try:
-        after = await conn.fetchval(_CLASSIFIED_COUNT_SQL, doc_id, run_id_1)
-    finally:
-        await conn.close()
+    after = await db_conn.fetchval(_CLASSIFIED_COUNT_SQL, doc_id, run_id_1)
     assert after == before, "stale message must not update any token row"
 
     # Run #2 still completes.

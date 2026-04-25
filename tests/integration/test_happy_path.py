@@ -1,10 +1,8 @@
 """§4.6 happy path: POST /process, poll until DONE, validate state shape."""
-import asyncpg
-
-from tests.integration._helpers import asyncpg_url, poll_status
+from tests.integration._helpers import poll_status
 
 
-async def test_happy_path(services, database_url):
+async def test_happy_path(services, db_conn):
     doc_id = "t-happy"
     text = "John Smith works at Acme Corp in New York on April 1, 2026."
 
@@ -42,12 +40,8 @@ async def test_happy_path(services, database_url):
     assert len(classified) == status["total_tokens"]
 
     # Sanity-check directly against the DB.
-    conn = await asyncpg.connect(asyncpg_url(database_url))
-    try:
-        n = await conn.fetchval(
-            "SELECT COUNT(*) FROM tokens WHERE document_id = $1 AND llm_classification IS NOT NULL",
-            doc_id,
-        )
-        assert n == status["total_tokens"]
-    finally:
-        await conn.close()
+    n = await db_conn.fetchval(
+        "SELECT COUNT(*) FROM tokens WHERE document_id = $1 AND llm_classification IS NOT NULL",
+        doc_id,
+    )
+    assert n == status["total_tokens"]

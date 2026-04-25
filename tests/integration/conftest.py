@@ -97,6 +97,16 @@ async def reset_db(database_url, _schema_and_topics):
     yield
 
 
+@pytest_asyncio.fixture
+async def db_conn(database_url, reset_db):
+    """Fresh asyncpg connection per test for direct DB assertions."""
+    conn = await asyncpg.connect(asyncpg_url(database_url))
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
 # --- Mock OpenAI -----------------------------------------------------------
 
 _LABEL_TO_CLASS = {

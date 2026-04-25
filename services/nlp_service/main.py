@@ -20,6 +20,10 @@ from libs.shared.outbox import relay_loop
 from services.nlp_service.handler import handle
 
 
+TOPIC = "extraction-requests"
+DLQ_TOPIC = "extraction-requests-dlq"
+
+
 async def main() -> None:
     settings = NlpSettings()
     configure_logging(settings.log_level)
@@ -38,7 +42,7 @@ async def main() -> None:
             "nlp-service", settings.group_instance_id, settings.kafka_bootstrap
         )
     )
-    consumer.subscribe(["extraction-requests"])
+    consumer.subscribe([TOPIC])
     async_consumer = AsyncConsumer(consumer)
 
     log.info("nlp-service started", group_instance_id=settings.group_instance_id)
@@ -71,7 +75,7 @@ async def main() -> None:
             except ValidationError as e:
                 log.error("schema validation failed; sending to DLQ", error=str(e))
                 await producer.produce(
-                    "extraction-requests-dlq", kmsg.key() or b"", kmsg.value()
+                    DLQ_TOPIC, kmsg.key() or b"", kmsg.value()
                 )
                 await async_consumer.commit(message=kmsg)
                 continue
@@ -90,7 +94,7 @@ async def main() -> None:
                             attempts=attempt,
                         )
                         await producer.produce(
-                            "extraction-requests-dlq",
+                            DLQ_TOPIC,
                             kmsg.key() or b"",
                             kmsg.value(),
                         )

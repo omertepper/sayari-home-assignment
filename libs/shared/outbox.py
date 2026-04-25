@@ -19,12 +19,16 @@ _INSERT_SQL = text(
 )
 
 
-# No RETURNING: executemany + RETURNING is awkward across drivers, and
-# bulk callers don't need the event_ids back.
+# Bulk insert without RETURNING: executemany + RETURNING isn't portable across
+# drivers, and the bulk callers don't need event_ids back.
 _BULK_INSERT_SQL = text(
     "INSERT INTO outbox_events (topic, partition_key, payload) "
     "VALUES (:topic, :pk, CAST(:payload AS JSONB))"
 )
+
+
+def _to_payload_str(payload: dict | str) -> str:
+    return payload if isinstance(payload, str) else json.dumps(payload)
 
 
 _CLAIM_SQL = text(
@@ -60,10 +64,9 @@ async def enqueue(
 
     The caller commits — the outbox row lives or dies with the surrounding state change.
     """
-    payload_json = payload if isinstance(payload, str) else json.dumps(payload)
     row = await session.execute(
         _INSERT_SQL,
-        {"topic": topic, "pk": partition_key, "payload": payload_json},
+        {"topic": topic, "pk": partition_key, "payload": _to_payload_str(payload)},
     )
     return row.scalar_one()
 
@@ -81,11 +84,7 @@ async def enqueue_many(
     if not rows:
         return
     params = [
-        {
-            "topic": topic,
-            "pk": pk,
-            "payload": payload if isinstance(payload, str) else json.dumps(payload),
-        }
+        {"topic": topic, "pk": pk, "payload": _to_payload_str(payload)}
         for topic, pk, payload in rows
     ]
     await session.execute(_BULK_INSERT_SQL, params)
@@ -144,10 +143,9 @@ async def relay_loop(
         # partition_key internally, so this is safe and dramatically faster
         # than awaiting acks one at a time.
         async def _produce_one(row):
-            payload_str = (
-                row.payload if isinstance(row.payload, str) else json.dumps(row.payload)
+            await producer.produce(
+                row.topic, row.partition_key, _to_payload_str(row.payload)
             )
-            await producer.produce(row.topic, row.partition_key, payload_str)
             return row.event_id
 
         results = await asyncio.gather(
@@ -165,8 +163,9 @@ async def relay_loop(
             else:
                 successful_ids.append(result)
 
-        # Phase C (one tx for the whole batch — Issue 2 spec allowed
-        # "per row, or batched"; batched saves N-1 commit round-trips).
+        # Phase C: one tx for the whole batch — saves N-1 commit round-trips
+        # vs. per-row tx. _mark_published is still called per row so tests
+        # can monkeypatch it to simulate a crash on a single mark.
         if successful_ids:
             try:
                 async with session_factory() as session:
