@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from libs.shared.db import get_current_run_id
 from libs.shared.kafka import AsyncProducer
 from libs.shared.logging import bind_contextvars, get_logger
 from libs.shared.messages import ClassificationRequest, ExtractionRequest
@@ -14,6 +13,7 @@ from services.nlp_service.extractor import extract
 from services.nlp_service.queries import (
     FINALIZE_DOCUMENT_SQL,
     INSERT_TOKEN_SQL,
+    SELECT_CURRENT_RUN_FOR_UPDATE_SQL,
     SELECT_TOKENS_SQL,
 )
 
@@ -28,18 +28,30 @@ async def handle(
 ) -> bool:
     """Process one ExtractionRequest.
 
-    Returns True on success or stale-drop (caller commits the Kafka offset in
-    both cases — stale messages are not retryable). Re-raises on transient
-    failures so the caller does not commit and Kafka redelivers.
+    Two transactions:
+      - tx 1 (early stale check): SELECT current_run_id FOR UPDATE. If stale,
+        return without running spaCy.
+      - tx 2 (writes): re-check current_run_id FOR UPDATE under lock; if
+        still valid, do all token inserts + outbox enqueues + FINALIZE in the
+        same locked transaction. FOR UPDATE serializes against the API's
+        run-bump UPSERT — a concurrent POST /process blocks on this row lock
+        until tx 2 commits, preventing tokens from being written under a
+        run_id that has since been superseded.
+
+    spaCy runs between the transactions (CPU-bound; must not hold a row lock).
+    Returns True on success or stale-drop. Re-raises on transient failures so
+    the caller does not commit the Kafka offset.
     """
     bind_contextvars(document_id=msg.document_id, run_id=str(msg.run_id))
 
     async with session_factory() as session:
         async with session.begin():
-            current_run_id = await get_current_run_id(session, msg.document_id)
+            current_run_id = await session.scalar(
+                SELECT_CURRENT_RUN_FOR_UPDATE_SQL, {"id": msg.document_id}
+            )
         if current_run_id != msg.run_id:
             log.info(
-                "stale message dropped",
+                "stale message dropped (early)",
                 expected_run_id=str(current_run_id) if current_run_id else None,
                 msg_run_id=str(msg.run_id),
             )
@@ -49,6 +61,17 @@ async def handle(
         entities = await asyncio.to_thread(extract, msg.text)
 
         async with session.begin():
+            current_run_id = await session.scalar(
+                SELECT_CURRENT_RUN_FOR_UPDATE_SQL, {"id": msg.document_id}
+            )
+            if current_run_id != msg.run_id:
+                log.info(
+                    "stale message dropped (post-extract)",
+                    expected_run_id=str(current_run_id) if current_run_id else None,
+                    msg_run_id=str(msg.run_id),
+                )
+                return True
+
             now = datetime.now(timezone.utc)
             for ent in entities:
                 await session.execute(
@@ -92,11 +115,6 @@ async def handle(
                 )
 
             # LAST in the transaction: the §3.2 Scenario B ordering invariant.
-            # If this UPDATE were committed before the outbox INSERTs, the LLM
-            # service could see total_tokens set and a partial classified_count
-            # equal to it, prematurely marking the document DONE. Because the
-            # UPDATE shares this transaction with all enqueue() calls, both the
-            # outbox rows and total_tokens become visible atomically.
             await session.execute(
                 FINALIZE_DOCUMENT_SQL,
                 {

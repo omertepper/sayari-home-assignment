@@ -1,6 +1,15 @@
 from sqlalchemy import text
 
 
+# FOR UPDATE serializes against the API's run-bump UPSERT for the same
+# document — a concurrent POST /process will block on this row lock until
+# the holding transaction commits, preventing race conditions where the
+# fence check passes but the writes belong to a now-stale run.
+SELECT_CURRENT_RUN_FOR_UPDATE_SQL = text(
+    "SELECT current_run_id FROM documents WHERE document_id = :id FOR UPDATE"
+)
+
+
 INSERT_TOKEN_SQL = text(
     """
     INSERT INTO tokens (
