@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sayari-poc"
+version = "0.1.0"
+description = "Sayari home assignment - document processing POC"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+api = [
+    "fastapi",
+    "uvicorn[standard]",
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "pydantic>=2",
+    "pydantic-settings",
+    "confluent-kafka>=2.4",
+    "openai>=1.40",
+    "structlog",
+    "tenacity",
+    "httpx",
+]
+nlp = [
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "pydantic>=2",
+    "pydantic-settings",
+    "confluent-kafka>=2.4",
+    "spacy>=3.7",
+    "structlog",
+    "tenacity",
+]
+llm = [
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "pydantic>=2",
+    "pydantic-settings",
+    "confluent-kafka>=2.4",
+    "openai>=1.40",
+    "structlog",
+    "tenacity",
+]
+dev = [
+    "fastapi",
+    "uvicorn[standard]",
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "pydantic>=2",
+    "pydantic-settings",
+    "confluent-kafka>=2.4",
+    "spacy>=3.7",
+    "openai>=1.40",
+    "structlog",
+    "tenacity",
+    "httpx",
+    "pytest",
+    "pytest-asyncio",
+    "testcontainers[kafka,postgres]",
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["libs*", "services*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]

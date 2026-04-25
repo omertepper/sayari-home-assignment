@@ -101,6 +101,20 @@ Deriving on read is cleaner, and the correct default under the principle that **
 
 Covered in §2.6. Gradual per-document routing via flags, dual-write safety net, indefinite legacy compat endpoint. Gives up: a longer migration window and temporary two-pipeline complexity. Gains: rollback is a flag flip, not a data migration.
 
+### Design decision 8: Batch-parallel LLM classify vs. serial per-message processing
+
+**Alternatives considered:**
+- **Serial consumer (the original implementation):** one OpenAI call at a time, single-message DB transaction, commit per message. Simple, but throughput is bounded by `1 / openai_latency` per consumer instance — at ~500ms per call, a 600-token document takes ~5 minutes.
+- **Semaphore-bounded in-flight, commit-per-task:** spawn one task per message up to a max concurrency limit, each task does its own DB write and Kafka commit. Recovers latency but breaks the single-writer-per-document property and inflates the commit rate.
+- **Batch parallel classify + bulk persist + watermark commit (chosen):** read–process–commit in batches. Fill a batch (size N or wait timeout), `asyncio.gather` the OpenAI calls, persist all results in one DB transaction, commit the highest offset per partition once.
+
+**Why batch + watermark:** canonical Kafka consumer pattern with well-understood failure semantics — any error in classify or persist means no commit, so the whole batch redelivers and is made safe by the existing idempotency: stale-drop, `WHERE llm_classification IS NULL` on the token UPDATE, the `WHERE llm_started_at IS NULL` predicate on `START_LLM_SQL`, and the `status='CLASSIFYING'` predicate on `DONE_TRANSITION_SQL`. The single-writer-per-document property is preserved because `partition.assignment.strategy=cooperative-sticky` already keeps all messages for one document on one consumer; bulk persist via one DB transaction reinforces single-writer for that batch's set of unique documents.
+
+**What we give up:**
+- A small latency floor of `LLM_BATCH_TIMEOUT_MS` under sparse traffic — the consumer waits up to that many ms after the first message in a batch before processing.
+- Head-of-line blocking inside a batch — if one OpenAI call in the batch is slow, the whole batch's persist phase waits for it. Tolerable for typical OpenAI latency variance; pathological cases are bounded by the per-request 30s timeout.
+- On any error in the batch, the whole batch redelivers — duplicate OpenAI cost is bounded at `LLM_BATCH_SIZE` per error event. Acceptable for the workload, and the classification cache (Decision 2) would close that gap if it ever matters.
+
 ---
 
 ## 3.2 Failure Scenarios
