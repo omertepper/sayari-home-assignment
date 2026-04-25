@@ -16,7 +16,7 @@ from libs.shared.kafka import (
 )
 from libs.shared.logging import configure_logging, get_logger
 from libs.shared.messages import ClassificationRequest
-from libs.shared.resilience import CircuitBreaker
+from libs.shared.resilience import CircuitBreaker, process_with_retry
 
 from services.llm_service.handler import classify_only, persist_classifications
 from services.llm_service.openai_client import LlmClient
@@ -27,6 +27,23 @@ log = get_logger("llm-service")
 
 TOPIC = "classification-requests"
 DLQ_TOPIC = "classification-requests-dlq"
+
+
+async def _parse_or_dlq(
+    kmsg: Message,
+    producer: AsyncProducer,
+    consumer: AsyncConsumer,
+) -> ClassificationRequest | None:
+    """Parse a Kafka message into a ClassificationRequest. On schema-validation
+    failure, send the raw payload to the DLQ topic and commit the offset;
+    return None so the caller skips it."""
+    try:
+        return ClassificationRequest.model_validate_json(kmsg.value())
+    except ValidationError as e:
+        log.error("schema validation failed; sending to DLQ", error=str(e))
+        await producer.produce(DLQ_TOPIC, kmsg.key() or b"", kmsg.value())
+        await consumer.commit(message=kmsg)
+        return None
 
 
 def _compute_watermark_tps(
@@ -47,9 +64,9 @@ async def _fill_batch(
     producer: AsyncProducer,
     settings: LlmSettings,
 ) -> list[tuple[ClassificationRequest, Message]]:
-    """Block on the first message; then collect more until LLM_BATCH_SIZE or
-    LLM_BATCH_TIMEOUT_MS elapses. Schema-invalid messages go to DLQ + commit
-    inline (they never enter the returned batch).
+    """Block on the first valid message; then top up until LLM_BATCH_SIZE or
+    LLM_BATCH_TIMEOUT_MS elapses. Schema-invalid messages are DLQ'd + committed
+    inline by _parse_or_dlq and never enter the batch.
 
     Returns [] when the initial poll returns nothing — lets the main loop
     re-check the stop flag without blocking forever.
@@ -63,15 +80,9 @@ async def _fill_batch(
         if kmsg.error():
             log.warning("kafka error", error=str(kmsg.error()))
             continue
-        try:
-            msg = ClassificationRequest.model_validate_json(kmsg.value())
+        msg = await _parse_or_dlq(kmsg, producer, consumer)
+        if msg is not None:
             batch.append((msg, kmsg))
-        except ValidationError as e:
-            log.error("schema validation failed; sending to DLQ", error=str(e))
-            await producer.produce(
-                DLQ_TOPIC, kmsg.key() or b"", kmsg.value()
-            )
-            await consumer.commit(message=kmsg)
 
     deadline = time.monotonic() + settings.llm_batch_timeout_ms / 1000.0
     while len(batch) < settings.llm_batch_size:
@@ -79,19 +90,11 @@ async def _fill_batch(
         if remaining <= 0:
             break
         kmsg = await consumer.poll(min(remaining, 0.1))
-        if kmsg is None:
+        if kmsg is None or kmsg.error():
             continue
-        if kmsg.error():
-            continue
-        try:
-            msg = ClassificationRequest.model_validate_json(kmsg.value())
+        msg = await _parse_or_dlq(kmsg, producer, consumer)
+        if msg is not None:
             batch.append((msg, kmsg))
-        except ValidationError as e:
-            log.error("schema validation failed; sending to DLQ", error=str(e))
-            await producer.produce(
-                DLQ_TOPIC, kmsg.key() or b"", kmsg.value()
-            )
-            await consumer.commit(message=kmsg)
 
     return batch
 
@@ -212,36 +215,27 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _stop)
 
-    # Inline batch retry: confluent-kafka's poll() advances client-side
-    # position even without commit, so a long-running consumer never sees
-    # redelivery without an explicit seek. We retry the same batch in-place
-    # up to max_handler_attempts; persistent failure -> DLQ every message in
-    # the batch + commit watermark + move on. Per the spec's simpler option:
-    # any one offset crossing the threshold takes the whole batch to DLQ.
+    # Inline batch retry via process_with_retry: confluent-kafka's poll()
+    # advances client-side position even without commit, so a long-running
+    # consumer never sees redelivery without an explicit seek. The helper
+    # retries _process_batch up to max_handler_attempts; persistent failure ->
+    # _dlq_and_commit_batch publishes every message in the batch to the DLQ
+    # and commits the watermark.
     try:
         while not stopping:
             batch = await _fill_batch(async_consumer, producer, settings)
             if not batch:
                 continue
-
-            attempt = 0
-            while True:
-                success = await _process_batch(
+            await process_with_retry(
+                process=lambda: _process_batch(
                     batch, async_consumer, session_factory, llm_client
-                )
-                if success:
-                    break
-                attempt += 1
-                if attempt >= settings.max_handler_attempts:
-                    log.error(
-                        "batch failed too many times; sending all to DLQ",
-                        batch_size=len(batch),
-                        attempts=attempt,
-                    )
-                    await _dlq_and_commit_batch(batch, async_consumer, producer)
-                    break
-                log.warning("batch failed; retrying", attempt=attempt)
-                await asyncio.sleep(1.0)
+                ),
+                on_dlq=lambda: _dlq_and_commit_batch(
+                    batch, async_consumer, producer
+                ),
+                max_attempts=settings.max_handler_attempts,
+                label="batch",
+            )
     finally:
         await producer.stop()
         await async_consumer.close()

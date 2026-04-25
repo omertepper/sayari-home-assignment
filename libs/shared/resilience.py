@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from enum import Enum
 
 from sqlalchemy.exc import OperationalError
@@ -9,6 +10,8 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
+
+from libs.shared.logging import get_logger
 
 retry_db = AsyncRetrying(
     stop=stop_after_attempt(3),
@@ -95,3 +98,37 @@ class CircuitBreaker:
                 self._state = CircuitState.CLOSED
                 self._opened_at = None
             return result
+
+
+async def process_with_retry(
+    *,
+    process: Callable[[], Awaitable[bool]],
+    on_dlq: Callable[[], Awaitable[None]],
+    max_attempts: int,
+    label: str,
+    sleep_seconds: float = 1.0,
+) -> None:
+    """Inline retry-with-DLQ for Kafka consumer handlers.
+
+    Calls `process()` until it returns True or has failed `max_attempts` times.
+    Failure = process returns False OR raises. After the threshold, calls
+    `on_dlq()` and returns. Both callables own the unit of work and the offset
+    commit semantics (the helper deliberately does not commit anything).
+    """
+    log = get_logger("resilience")
+    attempt = 0
+    while True:
+        try:
+            if await process():
+                return
+        except Exception:
+            log.exception(f"{label} raised; will retry", attempt=attempt + 1)
+        attempt += 1
+        if attempt >= max_attempts:
+            log.error(
+                f"{label} failed too many times; sending to DLQ", attempts=attempt
+            )
+            await on_dlq()
+            return
+        log.warning(f"{label} failed; retrying", attempt=attempt)
+        await asyncio.sleep(sleep_seconds)
