@@ -4,7 +4,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from libs.shared.db import Document, Token
 
 
-def upsert_document_stmt(document_id: str, run_id, now):
+def upsert_document_stmt(document_id: str, run_id, now, total_chunks: int):
     """Atomic UPSERT that re-initializes the run on every POST /process.
 
     Kept as `pg_insert().on_conflict_do_update()` because Postgres ON CONFLICT
@@ -17,6 +17,8 @@ def upsert_document_stmt(document_id: str, run_id, now):
         current_run_id=run_id,
         status="EXTRACTING",
         total_tokens=None,
+        total_chunks=total_chunks,
+        processed_chunk_indices=[],
         nlp_started_at=now,
         nlp_ended_at=None,
         llm_started_at=None,
@@ -30,6 +32,8 @@ def upsert_document_stmt(document_id: str, run_id, now):
             current_run_id=ins.excluded.current_run_id,
             status="EXTRACTING",
             total_tokens=None,
+            total_chunks=ins.excluded.total_chunks,
+            processed_chunk_indices=[],
             nlp_started_at=ins.excluded.nlp_started_at,
             nlp_ended_at=None,
             llm_started_at=None,
