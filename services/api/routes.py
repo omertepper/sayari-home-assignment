@@ -4,13 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from libs.shared.db import Document
 from libs.shared.logging import bind_contextvars
 from services.api.helpers import seconds_between, to_iso
 from services.api.orchestrator import ProcessRequest, ProcessResponse, handle_process
 from services.api.queries import (
-    STATUS_SQL,
-    list_tokens_count_sql,
-    list_tokens_select_sql,
+    classified_count_stmt,
+    list_tokens_count_stmt,
+    list_tokens_select_stmt,
 )
 
 router = APIRouter()
@@ -32,25 +33,29 @@ async def process(body: ProcessRequest, session: AsyncSession = Depends(get_sess
 @router.get("/documents/{document_id}/status")
 async def get_status(document_id: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     bind_contextvars(document_id=document_id)
-    row = (await session.execute(STATUS_SQL, {"id": document_id})).mappings().first()
-    if row is None:
+    doc = await session.get(Document, document_id)
+    if doc is None:
         raise HTTPException(status_code=404, detail="document not found")
 
+    classified_count = await session.scalar(
+        classified_count_stmt(doc.document_id, doc.current_run_id)
+    )
+
     return {
-        "document_id": row["document_id"],
-        "status": row["status"],
-        "total_tokens": row["total_tokens"],
-        "classified_count": row["classified_count"],
+        "document_id": doc.document_id,
+        "status": doc.status,
+        "total_tokens": doc.total_tokens,
+        "classified_count": classified_count or 0,
         "durations": {
-            "nlp_seconds": seconds_between(row["nlp_started_at"], row["nlp_ended_at"]),
-            "llm_seconds": seconds_between(row["llm_started_at"], row["llm_ended_at"]),
-            "total_seconds": seconds_between(row["nlp_started_at"], row["llm_ended_at"]),
+            "nlp_seconds": seconds_between(doc.nlp_started_at, doc.nlp_ended_at),
+            "llm_seconds": seconds_between(doc.llm_started_at, doc.llm_ended_at),
+            "total_seconds": seconds_between(doc.nlp_started_at, doc.llm_ended_at),
         },
         "timestamps": {
-            "nlp_started_at": to_iso(row["nlp_started_at"]),
-            "nlp_ended_at": to_iso(row["nlp_ended_at"]),
-            "llm_started_at": to_iso(row["llm_started_at"]),
-            "llm_ended_at": to_iso(row["llm_ended_at"]),
+            "nlp_started_at": to_iso(doc.nlp_started_at),
+            "nlp_ended_at": to_iso(doc.nlp_ended_at),
+            "llm_started_at": to_iso(doc.llm_started_at),
+            "llm_ended_at": to_iso(doc.llm_ended_at),
         },
     }
 
@@ -65,32 +70,33 @@ async def list_tokens(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     bind_contextvars(document_id=document_id)
-    where = ["document_id = :id"]
-    params: dict[str, Any] = {"id": document_id}
-    if classification is not None:
-        where.append("llm_classification = :classification")
-        params["classification"] = classification
-    if nlp_label is not None:
-        where.append("nlp_label = :nlp_label")
-        params["nlp_label"] = nlp_label
-    where_sql = " AND ".join(where)
-
-    total = await session.scalar(list_tokens_count_sql(where_sql), params)
-    rows = (
-        await session.execute(
-            list_tokens_select_sql(where_sql),
-            {**params, "limit": limit, "offset": offset},
+    total = await session.scalar(
+        list_tokens_count_stmt(document_id, classification, nlp_label)
+    )
+    tokens = (
+        await session.scalars(
+            list_tokens_select_stmt(document_id, classification, nlp_label, limit, offset)
         )
-    ).mappings().all()
+    ).all()
 
-    items = []
-    for r in rows:
-        item = dict(r)
-        item["token_id"] = str(item["token_id"])
-        item["run_id"] = str(item["run_id"])
-        item["classified_at"] = to_iso(item["classified_at"])
-        item["created_at"] = to_iso(item["created_at"])
-        items.append(item)
+    items = [
+        {
+            "token_id": str(t.token_id),
+            "document_id": t.document_id,
+            "run_id": str(t.run_id),
+            "text": t.text,
+            "nlp_label": t.nlp_label,
+            "start_char": t.start_char,
+            "end_char": t.end_char,
+            "sentence": t.sentence,
+            "llm_classification": t.llm_classification,
+            "llm_confidence": t.llm_confidence,
+            "llm_reasoning": t.llm_reasoning,
+            "classified_at": to_iso(t.classified_at),
+            "created_at": to_iso(t.created_at),
+        }
+        for t in tokens
+    ]
 
     return {"items": items, "total": total or 0, "limit": limit, "offset": offset}
 

@@ -1,11 +1,12 @@
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from libs.shared.db import OutboxEvent
 from libs.shared.kafka import AsyncProducer
 from libs.shared.logging import get_logger
 
@@ -13,45 +14,12 @@ from libs.shared.logging import get_logger
 log = get_logger("outbox")
 
 
-_INSERT_SQL = text(
-    "INSERT INTO outbox_events (topic, partition_key, payload) "
-    "VALUES (:topic, :pk, CAST(:payload AS JSONB)) RETURNING event_id"
-)
-
-
-# Bulk insert without RETURNING: executemany + RETURNING isn't portable across
-# drivers, and the bulk callers don't need event_ids back.
-_BULK_INSERT_SQL = text(
-    "INSERT INTO outbox_events (topic, partition_key, payload) "
-    "VALUES (:topic, :pk, CAST(:payload AS JSONB))"
-)
-
-
 def _to_payload_str(payload: dict | str) -> str:
     return payload if isinstance(payload, str) else json.dumps(payload)
 
 
-_CLAIM_SQL = text(
-    """
-    SELECT event_id, topic, partition_key, payload
-      FROM outbox_events
-     WHERE published_at IS NULL
-       AND (claimed_at IS NULL OR claimed_at < :cutoff)
-     ORDER BY created_at
-     LIMIT :batch_size
-     FOR UPDATE SKIP LOCKED
-    """
-)
-
-
-_MARK_CLAIMED_SQL = text(
-    "UPDATE outbox_events SET claimed_at = :claimed_at WHERE event_id = ANY(:ids)"
-)
-
-
-_MARK_PUBLISHED_SQL = text(
-    "UPDATE outbox_events SET published_at = NOW() WHERE event_id = :event_id"
-)
+def _to_payload_dict(payload: dict | str) -> dict:
+    return payload if isinstance(payload, dict) else json.loads(payload)
 
 
 async def enqueue(
@@ -64,37 +32,51 @@ async def enqueue(
 
     The caller commits — the outbox row lives or dies with the surrounding state change.
     """
-    row = await session.execute(
-        _INSERT_SQL,
-        {"topic": topic, "pk": partition_key, "payload": _to_payload_str(payload)},
+    event = OutboxEvent(
+        event_id=uuid4(),
+        topic=topic,
+        partition_key=partition_key,
+        payload=_to_payload_dict(payload),
+        created_at=datetime.now(timezone.utc),
     )
-    return row.scalar_one()
+    session.add(event)
+    return event.event_id
 
 
 async def enqueue_many(
     session: AsyncSession,
     rows: list[tuple[str, str, dict | str]],
 ) -> None:
-    """Bulk-insert N outbox rows in one executemany. Caller commits.
+    """Bulk-insert N outbox rows. Caller commits.
 
     Each tuple is (topic, partition_key, payload). Use this instead of a loop
     over enqueue() for fan-out paths (e.g. the NLP service publishing one
-    classification per token) — one round-trip vs N.
+    classification per token) — session.add_all flushes as one batch insert.
     """
     if not rows:
         return
-    params = [
-        {"topic": topic, "pk": pk, "payload": _to_payload_str(payload)}
-        for topic, pk, payload in rows
-    ]
-    await session.execute(_BULK_INSERT_SQL, params)
+    now = datetime.now(timezone.utc)
+    session.add_all(
+        OutboxEvent(
+            event_id=uuid4(),
+            topic=topic,
+            partition_key=partition_key,
+            payload=_to_payload_dict(payload),
+            created_at=now,
+        )
+        for topic, partition_key, payload in rows
+    )
 
 
 async def _mark_published(session: AsyncSession, event_id: UUID) -> None:
-    """Wrapper around the published_at UPDATE so tests can monkeypatch the
-    publish-mark step independently to simulate a crash between produce and
-    mark."""
-    await session.execute(_MARK_PUBLISHED_SQL, {"event_id": event_id})
+    """Load the event and stamp published_at via attribute mutation.
+
+    Wrapped in its own function so tests can monkeypatch the publish-mark step
+    to simulate a crash between produce and mark.
+    """
+    event = await session.get(OutboxEvent, event_id)
+    if event is not None:
+        event.published_at = datetime.now(timezone.utc)
 
 
 async def relay_loop(
@@ -108,11 +90,13 @@ async def relay_loop(
     """Outbox relay split into three phases per row to keep DB lock windows
     short and isolate broker latency from API outbox writes:
 
-      Phase A (one short tx): SELECT unclaimed-or-stale rows FOR UPDATE
-        SKIP LOCKED; stamp claimed_at on each; commit. The rows are now
-        reserved for this relay but no row locks are held.
-      Phase B (no tx): for each claimed row, await producer.produce(...).
-      Phase C (one tx per row): _mark_published stamps published_at = NOW().
+      Phase A (one short tx): SELECT unclaimed-or-stale OutboxEvent rows
+        FOR UPDATE SKIP LOCKED, then one bulk UPDATE to stamp claimed_at on
+        all of them. Bulk UPDATE keeps the lock window short — per-instance
+        attribute mutation would flush as N individual UPDATEs.
+      Phase B (no tx): for each claimed event, await producer.produce(...).
+      Phase C (one tx for the batch): load each event by id and stamp
+        published_at via attribute mutation.
 
     If the relay crashes (or _mark_published raises) between phase B and C,
     the row stays claimed but unpublished. After stale_claim_seconds elapses,
@@ -124,47 +108,59 @@ async def relay_loop(
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_claim_seconds)
         async with session_factory() as session:
             async with session.begin():
-                result = await session.execute(
-                    _CLAIM_SQL, {"cutoff": cutoff, "batch_size": batch_size}
+                stmt = (
+                    select(OutboxEvent)
+                    .where(
+                        OutboxEvent.published_at.is_(None),
+                        (OutboxEvent.claimed_at.is_(None))
+                        | (OutboxEvent.claimed_at < cutoff),
+                    )
+                    .order_by(OutboxEvent.created_at)
+                    .limit(batch_size)
+                    .with_for_update(skip_locked=True)
                 )
-                rows = result.all()
-                if not rows:
-                    await asyncio.sleep(idle_sleep)
-                    continue
-                await session.execute(
-                    _MARK_CLAIMED_SQL,
-                    {
-                        "claimed_at": datetime.now(timezone.utc),
-                        "ids": [row.event_id for row in rows],
-                    },
-                )
+                events: list[OutboxEvent] = list((await session.scalars(stmt)).all())
+                if events:
+                    await session.execute(
+                        update(OutboxEvent)
+                        .where(
+                            OutboxEvent.event_id.in_([e.event_id for e in events])
+                        )
+                        .values(claimed_at=datetime.now(timezone.utc))
+                        .execution_options(synchronize_session=False)
+                    )
+
+        if not events:
+            await asyncio.sleep(idle_sleep)
+            continue
 
         # Phase B (no tx): parallel produce — librdkafka serializes per
         # partition_key internally, so this is safe and dramatically faster
-        # than awaiting acks one at a time.
-        async def _produce_one(row):
+        # than awaiting acks one at a time. Events are detached after the
+        # commit above; expire_on_commit=False keeps their attributes usable.
+        async def _produce_one(event: OutboxEvent) -> UUID:
             await producer.produce(
-                row.topic, row.partition_key, _to_payload_str(row.payload)
+                event.topic, event.partition_key, _to_payload_str(event.payload)
             )
-            return row.event_id
+            return event.event_id
 
         results = await asyncio.gather(
-            *(_produce_one(row) for row in rows),
+            *(_produce_one(e) for e in events),
             return_exceptions=True,
         )
-        successful_ids: list = []
-        for row, result in zip(rows, results):
+        successful_ids: list[UUID] = []
+        for event, result in zip(events, results):
             if isinstance(result, Exception):
                 log.error(
                     "outbox publish failed; row will retry after stale-claim timeout",
-                    event_id=str(row.event_id),
+                    event_id=str(event.event_id),
                     error=str(result),
                 )
             else:
                 successful_ids.append(result)
 
         # Phase C: one tx for the whole batch — saves N-1 commit round-trips
-        # vs. per-row tx. _mark_published is still called per row so tests
+        # vs. per-row tx. _mark_published is still called per event so tests
         # can monkeypatch it to simulate a crash on a single mark.
         if successful_ids:
             try:
