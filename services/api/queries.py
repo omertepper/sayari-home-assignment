@@ -1,63 +1,108 @@
-from sqlalchemy import text
-from sqlalchemy.sql.elements import TextClause
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from libs.shared.db import Document, Token
 
 
-STATUS_SQL = text(
+def upsert_document_stmt(document_id: str, run_id, now):
+    """Atomic UPSERT that re-initializes the run on every POST /process.
+
+    Kept as `pg_insert().on_conflict_do_update()` because Postgres ON CONFLICT
+    is the only race-free atomic upsert under contention; the ORM
+    "load-or-create" pattern (`session.get`; if None then `session.add`) opens
+    a window where two concurrent POSTs both see no row and both insert.
     """
-    SELECT d.document_id, d.status, d.total_tokens,
-           COUNT(t.*) FILTER (WHERE t.llm_classification IS NOT NULL) AS classified_count,
-           d.nlp_started_at, d.nlp_ended_at, d.llm_started_at, d.llm_ended_at
-      FROM documents d
-      LEFT JOIN tokens t ON t.document_id = d.document_id AND t.run_id = d.current_run_id
-     WHERE d.document_id = :id
-     GROUP BY d.document_id
-    """
-)
-
-
-UPSERT_SQL = text(
-    """
-    INSERT INTO documents (
-        document_id, current_run_id, status, total_tokens,
-        nlp_started_at, nlp_ended_at, llm_started_at, llm_ended_at,
-        created_at, updated_at
+    ins = pg_insert(Document).values(
+        document_id=document_id,
+        current_run_id=run_id,
+        status="EXTRACTING",
+        total_tokens=None,
+        nlp_started_at=now,
+        nlp_ended_at=None,
+        llm_started_at=None,
+        llm_ended_at=None,
+        created_at=now,
+        updated_at=now,
     )
-    VALUES (
-        :document_id, :run_id, 'EXTRACTING', NULL,
-        :now, NULL, NULL, NULL,
-        :now, :now
+    return ins.on_conflict_do_update(
+        index_elements=["document_id"],
+        set_=dict(
+            current_run_id=ins.excluded.current_run_id,
+            status="EXTRACTING",
+            total_tokens=None,
+            nlp_started_at=ins.excluded.nlp_started_at,
+            nlp_ended_at=None,
+            llm_started_at=None,
+            llm_ended_at=None,
+            updated_at=ins.excluded.updated_at,
+        ),
     )
-    ON CONFLICT (document_id) DO UPDATE SET
-        current_run_id = EXCLUDED.current_run_id,
-        status         = 'EXTRACTING',
-        total_tokens   = NULL,
-        nlp_started_at = EXCLUDED.nlp_started_at,
-        nlp_ended_at   = NULL,
-        llm_started_at = NULL,
-        llm_ended_at   = NULL,
-        updated_at     = EXCLUDED.updated_at
-    """
-)
+
+
+def classified_count_stmt(document_id: str, current_run_id):
+    """Count tokens with a non-null llm_classification for the given run."""
+    return (
+        select(func.count())
+        .select_from(Token)
+        .where(
+            Token.document_id == document_id,
+            Token.run_id == current_run_id,
+            Token.llm_classification.is_not(None),
+        )
+    )
+
+
+def _apply_token_filters(stmt, classification: str | None, nlp_label: str | None):
+    if classification is not None:
+        stmt = stmt.where(Token.llm_classification == classification)
+    if nlp_label is not None:
+        stmt = stmt.where(Token.nlp_label == nlp_label)
+    return stmt
 
 
 # Scoping the result to the current run keeps pagination coherent across
-# re-runs of the same document. The :id parameter shared with where_sql
-# already carries document_id, so the subquery doesn't need a new bind.
-_RUN_SCOPE_PREDICATE = (
-    "run_id = (SELECT current_run_id FROM documents WHERE document_id = :id)"
-)
-
-
-def list_tokens_count_sql(where_sql: str) -> TextClause:
-    return text(
-        f"SELECT COUNT(*) FROM tokens WHERE {where_sql} AND {_RUN_SCOPE_PREDICATE}"
+# re-runs of the same document.
+def _run_scope(document_id: str):
+    return (
+        select(Document.current_run_id)
+        .where(Document.document_id == document_id)
+        .scalar_subquery()
     )
 
 
-def list_tokens_select_sql(where_sql: str) -> TextClause:
-    return text(
-        f"SELECT token_id, document_id, run_id, text, nlp_label, start_char, end_char, "
-        f"sentence, llm_classification, llm_confidence, llm_reasoning, classified_at, created_at "
-        f"FROM tokens WHERE {where_sql} AND {_RUN_SCOPE_PREDICATE} "
-        f"ORDER BY start_char ASC, token_id ASC LIMIT :limit OFFSET :offset"
+def list_tokens_count_stmt(
+    document_id: str,
+    classification: str | None,
+    nlp_label: str | None,
+):
+    stmt = (
+        select(func.count())
+        .select_from(Token)
+        .where(
+            Token.document_id == document_id,
+            Token.run_id == _run_scope(document_id),
+        )
     )
+    return _apply_token_filters(stmt, classification, nlp_label)
+
+
+def list_tokens_select_stmt(
+    document_id: str,
+    classification: str | None,
+    nlp_label: str | None,
+    limit: int,
+    offset: int,
+):
+    """Returns a `select(Token)` — execute via `session.scalars(...)` to get
+    `Token` instances back."""
+    stmt = (
+        select(Token)
+        .where(
+            Token.document_id == document_id,
+            Token.run_id == _run_scope(document_id),
+        )
+        .order_by(Token.start_char.asc(), Token.token_id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return _apply_token_filters(stmt, classification, nlp_label)

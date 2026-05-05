@@ -4,19 +4,16 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from libs.shared.db import Document, Token
 from libs.shared.kafka import AsyncProducer
 from libs.shared.logging import bind_contextvars, get_logger
 from libs.shared.messages import ClassificationRequest, ExtractionRequest
 from libs.shared.outbox import enqueue_many
 from services.nlp_service.extractor import extract
-from services.nlp_service.queries import (
-    FINALIZE_DOCUMENT_SQL,
-    INSERT_TOKEN_SQL,
-    SELECT_CURRENT_RUN_FOR_UPDATE_SQL,
-    SELECT_TOKENS_SQL,
-)
+from services.nlp_service.queries import INSERT_TOKEN_SQL
 
 
 log = get_logger("nlp-service")
@@ -59,26 +56,34 @@ async def handle(
     return True
 
 
+async def _load_doc_if_current(
+    session: AsyncSession,
+    msg: ExtractionRequest,
+    *,
+    when: str,
+) -> Document | None:
+    """Load Document under FOR UPDATE; return it if current_run_id matches the
+    message, else log a stale-drop and return None."""
+    doc = await session.get(Document, msg.document_id, with_for_update=True)
+    if doc is None or doc.current_run_id != msg.run_id:
+        log.info(
+            f"stale message dropped ({when})",
+            expected_run_id=str(doc.current_run_id) if doc else None,
+            msg_run_id=str(msg.run_id),
+        )
+        return None
+    return doc
+
+
 async def _is_current_run(
     msg: ExtractionRequest,
     session_factory: async_sessionmaker[AsyncSession],
     *,
     when: str,
 ) -> bool:
-    """FOR UPDATE fence-check in its own short transaction."""
     async with session_factory() as session:
         async with session.begin():
-            current = await session.scalar(
-                SELECT_CURRENT_RUN_FOR_UPDATE_SQL, {"id": msg.document_id}
-            )
-    if current != msg.run_id:
-        log.info(
-            f"stale message dropped ({when})",
-            expected_run_id=str(current) if current else None,
-            msg_run_id=str(msg.run_id),
-        )
-        return False
-    return True
+            return (await _load_doc_if_current(session, msg, when=when)) is not None
 
 
 async def _persist_extraction(
@@ -87,49 +92,56 @@ async def _persist_extraction(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> int | None:
     """Re-fence under FOR UPDATE, then in the same transaction: bulk insert
-    tokens, re-read canonical rows, bulk-enqueue classifications, and FINALIZE
-    the document. Returns the token count, or None if the run is now stale."""
+    tokens, re-read canonical Token instances, bulk-enqueue classifications,
+    and finalize the document via attribute mutation. Returns the token count,
+    or None if the run is now stale."""
     async with session_factory() as session:
         async with session.begin():
-            current = await session.scalar(
-                SELECT_CURRENT_RUN_FOR_UPDATE_SQL, {"id": msg.document_id}
-            )
-            if current != msg.run_id:
-                log.info(
-                    "stale message dropped (post-extract)",
-                    expected_run_id=str(current) if current else None,
-                    msg_run_id=str(msg.run_id),
-                )
+            doc = await _load_doc_if_current(session, msg, when="post-extract")
+            if doc is None:
                 return None
 
             now = datetime.now(timezone.utc)
             if entities:
+                # ON CONFLICT DO NOTHING is the idempotency mechanism for Kafka
+                # redelivery — a redelivered NLP message finds the same (doc,
+                # run, span) rows already present and skips them silently.
+                # Postgres-specific; no ORM unit-of-work equivalent.
                 await session.execute(
                     INSERT_TOKEN_SQL, _token_rows(msg, entities, now)
                 )
 
-            # Re-read canonical token rows: ON CONFLICT DO NOTHING does not
-            # return token_ids for already-present rows from a prior redelivery,
-            # so we always SELECT to get the authoritative ids.
-            result = await session.execute(
-                SELECT_TOKENS_SQL,
-                {"document_id": msg.document_id, "run_id": msg.run_id},
+            # Re-read canonical Token instances: ON CONFLICT DO NOTHING does
+            # not return token_ids for already-present rows from a prior
+            # redelivery, so we always SELECT to get the authoritative ids.
+            tokens: list[Token] = list(
+                (
+                    await session.scalars(
+                        select(Token)
+                        .where(
+                            Token.document_id == msg.document_id,
+                            Token.run_id == msg.run_id,
+                        )
+                        .order_by(Token.start_char)
+                    )
+                ).all()
             )
-            rows = result.all()
 
-            await enqueue_many(session, _classification_messages(msg, rows, now))
+            await enqueue_many(
+                session, _classification_messages(msg, tokens, now)
+            )
 
             # LAST in the transaction: the §3.2 Scenario B ordering invariant.
-            await session.execute(
-                FINALIZE_DOCUMENT_SQL,
-                {
-                    "n": len(rows),
-                    "document_id": msg.document_id,
-                    "run_id": msg.run_id,
-                },
-            )
+            # `total_tokens is None` is the Kafka-redelivery idempotency check;
+            # holding FOR UPDATE on the Document row makes the Python-side
+            # check safe against concurrent writers.
+            if doc.total_tokens is None:
+                doc.total_tokens = len(tokens)
+                doc.nlp_ended_at = now
+                doc.status = "CLASSIFYING"
+                doc.updated_at = now
 
-        return len(rows)
+        return len(tokens)
 
 
 def _token_rows(
@@ -155,7 +167,7 @@ def _token_rows(
 
 def _classification_messages(
     msg: ExtractionRequest,
-    rows: list[Any],
+    tokens: list[Token],
     now: datetime,
 ) -> list[tuple[str, str, dict[str, Any]]]:
     return [
@@ -165,14 +177,14 @@ def _classification_messages(
             ClassificationRequest(
                 document_id=msg.document_id,
                 run_id=msg.run_id,
-                token_id=row.token_id,
-                text=row.text,
-                nlp_label=row.nlp_label,
-                sentence=row.sentence or "",
-                start_char=row.start_char,
-                end_char=row.end_char,
+                token_id=t.token_id,
+                text=t.text,
+                nlp_label=t.nlp_label,
+                sentence=t.sentence or "",
+                start_char=t.start_char,
+                end_char=t.end_char,
                 published_at=now,
             ).model_dump(mode="json"),
         )
-        for row in rows
+        for t in tokens
     ]

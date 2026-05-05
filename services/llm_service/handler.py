@@ -1,19 +1,17 @@
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from libs.shared.db import get_current_run_id
+from libs.shared.db import Document, Token, get_current_run_id
 from libs.shared.logging import get_logger
 from libs.shared.messages import ClassificationRequest
 from services.llm_service.openai_client import LlmClient
 from services.llm_service.prompts import INPUT_USD_PER_1K, OUTPUT_USD_PER_1K
-from services.llm_service.queries import (
-    DONE_TRANSITION_SQL,
-    START_LLM_SQL,
-    UPDATE_TOKEN_SQL,
-)
+from services.llm_service.queries import UPDATE_TOKEN_SQL
 
 
 log = get_logger("llm-service")
@@ -87,22 +85,17 @@ async def persist_classifications(
 ) -> None:
     """Phase 3 of the batched consumer: one DB transaction for the whole batch.
 
-    - START_LLM_SQL via executemany over unique (document_id, run_id) pairs in
-      the batch (predicate WHERE llm_started_at IS NULL keeps it idempotent).
-      `batch_started_at` is the Python-side wall-clock captured before classify;
-      passing it (vs. NOW()) keeps llm_seconds non-zero in the single-batch case
-      where START_LLM_SQL and DONE_TRANSITION_SQL share one transaction.
-    - UPDATE_TOKEN_SQL via executemany over per-item params (the existing
-      single-row SQL — no SQL changes needed).
-    - DONE_TRANSITION_SQL once per unique document_id; capture RETURNING for
-      the existing done-transition log line.
+    Document state transitions (start_llm and DONE) use the ORM unit-of-work:
+    load `Document` instances under FOR UPDATE, mutate attributes, let the
+    session flush on commit. The per-token UPDATE stays as a Core bulk
+    statement — see comment in queries.py.
     """
     if not items:
         return
 
     # Preserve insertion order while deduping; lets the loop below print
     # done-transition logs in document-arrival order.
-    unique_doc_runs: dict[tuple[str, Any], None] = {}
+    unique_doc_runs: dict[tuple[str, UUID], None] = {}
     for msg, _ in items:
         unique_doc_runs[(msg.document_id, msg.run_id)] = None
 
@@ -119,26 +112,77 @@ async def persist_classifications(
 
     async with session_factory() as session:
         async with session.begin():
-            await session.execute(
-                START_LLM_SQL,
-                [
-                    {"id": d, "rid": r, "started_at": batch_started_at}
-                    for d, r in unique_doc_runs
-                ],
-            )
-            await session.execute(UPDATE_TOKEN_SQL, update_params)
+            docs_by_id: dict[str, Document] = {
+                d.document_id: d
+                for d in (
+                    await session.scalars(
+                        select(Document)
+                        .where(
+                            Document.document_id.in_(
+                                [d for d, _ in unique_doc_runs]
+                            )
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+            }
 
+            now = datetime.now(timezone.utc)
+
+            # Stamp llm_started_at on each fresh doc via attribute mutation.
+            # `batch_started_at` is the Python wall-clock captured before
+            # classify; using it (vs. session-flush time) keeps llm_seconds
+            # accurate when start and DONE share one transaction.
             for document_id, run_id in unique_doc_runs:
-                done_row = (
+                doc = docs_by_id.get(document_id)
+                if doc is None or doc.current_run_id != run_id:
+                    continue
+                if doc.llm_started_at is None:
+                    doc.llm_started_at = batch_started_at
+                    doc.updated_at = now
+
+            # Bulk per-token UPDATE via the connection (shares the session's
+            # transaction). See queries.py for why this stays Core.
+            conn = await session.connection()
+            await conn.execute(UPDATE_TOKEN_SQL, update_params)
+
+            # DONE transition per document. One grouped COUNT for all docs in
+            # the batch — runs in the same tx and sees the bulk-UPDATE's
+            # effects (READ COMMITTED self-visibility). Holding FOR UPDATE on
+            # the doc rows makes the status/total_tokens predicates safe in
+            # Python.
+            doc_run_pairs = [
+                (d.document_id, d.current_run_id) for d in docs_by_id.values()
+            ]
+            classified_by_doc: dict[str, int] = dict(
+                (
                     await session.execute(
-                        DONE_TRANSITION_SQL,
-                        {"id": document_id, "rid": run_id},
+                        select(Token.document_id, func.count())
+                        .where(
+                            tuple_(Token.document_id, Token.run_id).in_(
+                                doc_run_pairs
+                            ),
+                            Token.llm_classification.is_not(None),
+                        )
+                        .group_by(Token.document_id)
                     )
-                ).first()
-                if done_row is not None:
-                    log.info(
-                        "done transition",
-                        document_id=document_id,
-                        total_tokens=done_row.total_tokens,
-                        llm_ended_at=str(done_row.llm_ended_at),
-                    )
+                ).all()
+            )
+            for document_id, run_id in unique_doc_runs:
+                doc = docs_by_id.get(document_id)
+                if doc is None or doc.current_run_id != run_id:
+                    continue
+                if doc.status != "CLASSIFYING" or doc.total_tokens is None:
+                    continue
+                if classified_by_doc.get(doc.document_id, 0) != doc.total_tokens:
+                    continue
+
+                doc.status = "DONE"
+                doc.llm_ended_at = now
+                doc.updated_at = now
+                log.info(
+                    "done transition",
+                    document_id=doc.document_id,
+                    total_tokens=doc.total_tokens,
+                    llm_ended_at=str(doc.llm_ended_at),
+                )

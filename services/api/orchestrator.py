@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from libs.shared.messages import ExtractionRequest
 from libs.shared.outbox import enqueue
 from libs.shared.resilience import retry_db
-from services.api.queries import UPSERT_SQL
+from services.api.queries import upsert_document_stmt
 
 
 class ProcessRequest(BaseModel):
@@ -26,10 +26,7 @@ async def handle_process(body: ProcessRequest, session: AsyncSession) -> Process
 
     async def _do() -> None:
         async with session.begin():
-            await session.execute(
-                UPSERT_SQL,
-                {"document_id": body.document_id, "run_id": new_run_id, "now": now},
-            )
+            await session.execute(upsert_document_stmt(body.document_id, new_run_id, now))
             payload = ExtractionRequest(
                 document_id=body.document_id,
                 run_id=new_run_id,

@@ -107,10 +107,10 @@ async def _process_batch(
       document, one watermark commit per partition is the canonical Kafka
       consumer pattern.
     - Failure semantics: any error in classify or persist -> no commit ->
-      entire batch redelivers on the next poll. Idempotency (stale-drop +
-      WHERE llm_classification IS NULL + START_LLM_SQL llm_started_at IS NULL
-      predicate + DONE_TRANSITION_SQL status='CLASSIFYING' predicate) makes
-      duplicates safe no-ops.
+      entire batch redelivers on the next poll. Idempotency layers (stale-
+      drop on run fence; bulk Token UPDATE with WHERE llm_classification IS
+      NULL; in-Python `if doc.llm_started_at is None` and `if doc.status ==
+      'CLASSIFYING'` checks under FOR UPDATE) make duplicates safe no-ops.
     - Tradeoff knobs: LLM_BATCH_SIZE controls fan-out; LLM_BATCH_TIMEOUT_MS
       is the latency floor under sparse traffic.
     """
