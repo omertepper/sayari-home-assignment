@@ -22,6 +22,7 @@ api = [
     "structlog",
     "tenacity",
     "httpx",
+    "orjson",
 ]
 nlp = [
     "sqlalchemy[asyncio]>=2.0",
@@ -32,6 +33,7 @@ nlp = [
     "spacy>=3.7",
     "structlog",
     "tenacity",
+    "orjson",
 ]
 llm = [
     "sqlalchemy[asyncio]>=2.0",
@@ -42,6 +44,7 @@ llm = [
     "openai>=1.40",
     "structlog",
     "tenacity",
+    "orjson",
 ]
 dev = [
     "fastapi",
@@ -60,6 +63,7 @@ dev = [
     "pytest-asyncio",
     "testcontainers[kafka,postgres]",
     "ruff",
+    "orjson",
 ]
 
 [tool.setuptools.packages.find]

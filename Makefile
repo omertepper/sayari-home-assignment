@@ -1,6 +1,9 @@
 PYTHON ?= python3
 
-.PHONY: env demo demo-stale demo-query demo-nlp-vs-llm test zip
+# Default body size for `make demo-large-body`; override e.g. SIZE_MB=20.
+SIZE_MB ?= 100
+
+.PHONY: env demo demo-stale demo-query demo-nlp-vs-llm demo-large-body test zip
 
 env:
 	docker compose up --build
@@ -189,6 +192,48 @@ demo-nlp-vs-llm:
 	@echo "==> Disagreements only:"
 	@curl -fsS 'http://localhost:8080/documents/demo-nlp-vs-llm/tokens?limit=500' \
 	  | jq -r '.items[] | select(.nlp_label != .llm_classification) | "    \(.text)\t|\t\(.nlp_label)\t|\t\(.llm_classification)"'
+	@echo ""
+
+# Demo of the large-body fix: POST a SIZE_MB body (default 100MB) while a
+# background poller hammers /healthz. After the POST returns, prints latency
+# stats for every /healthz call that landed during the request. Pre-fix, most
+# samples were 3-5s. Post-fix, they should all be well under 100ms.
+demo-large-body:
+	@test -f .env || { echo "Error: .env not found. Run: cp .env.example .env  (and set OPENAI_API_KEY)"; exit 1; }
+	docker compose up -d --build
+	@echo ""
+	@echo "==> Waiting for api to be healthy..."
+	@until curl -fsS http://localhost:8080/healthz >/dev/null 2>&1; do sleep 1; done
+	@echo "    api ready"
+	@echo ""
+	@echo "==> Generating ~$(SIZE_MB)MB body to /tmp/demo-big-body.json"
+	@$(PYTHON) -c "import json; n=int($(SIZE_MB))*1_000_000; prefix='John Smith works at Acme Corp in New York on April 1, 2026. '; body=prefix + ('a' * (n - len(prefix))); open('/tmp/demo-big-body.json','w').write(json.dumps({'document_id':'demo-big-body','text':body}))"
+	@ls -lh /tmp/demo-big-body.json | awk '{print "    body file size:", $$5}'
+	@echo ""
+	@echo "==> Starting /healthz poller in background (sample every 50ms)"
+	@: > /tmp/demo-healthz.log
+	@( while true; do \
+	    curl -s -o /dev/null -w "%{time_total}\n" http://localhost:8080/healthz >> /tmp/demo-healthz.log; \
+	    sleep 0.05; \
+	  done ) & echo $$! > /tmp/demo-poller.pid
+	@echo ""
+	@echo "==> POSTing $(SIZE_MB)MB body (the moment of truth)..."
+	@curl -fsS -XPOST http://localhost:8080/process \
+	    -H 'Content-Type: application/json' \
+	    --data @/tmp/demo-big-body.json \
+	    -o /dev/null \
+	    -w "    POST completed in %{time_total}s\n"
+	@kill $$(cat /tmp/demo-poller.pid) 2>/dev/null || true; rm -f /tmp/demo-poller.pid
+	@echo ""
+	@echo "==> /healthz latency during the POST:"
+	@$(PYTHON) -c "lines=[float(l) for l in open('/tmp/demo-healthz.log') if l.strip()]; lines.sort(); n=len(lines); \
+	    (print('    no samples landed during the POST') if n == 0 else \
+	     print(f'    samples: {n}'), \
+	     print(f'    min:     {lines[0]*1000:.1f} ms'), \
+	     print(f'    p50:     {lines[n//2]*1000:.1f} ms'), \
+	     print(f'    p90:     {lines[min(n-1,int(n*0.90))]*1000:.1f} ms'), \
+	     print(f'    p99:     {lines[min(n-1,int(n*0.99))]*1000:.1f} ms'), \
+	     print(f'    max:     {lines[-1]*1000:.1f} ms'))"
 	@echo ""
 
 test:

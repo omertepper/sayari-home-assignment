@@ -1,15 +1,22 @@
 CREATE TABLE documents (
-    document_id       TEXT PRIMARY KEY,
-    current_run_id    UUID NOT NULL,
-    status            TEXT NOT NULL
-                      CHECK (status IN ('PENDING', 'EXTRACTING', 'CLASSIFYING', 'DONE', 'FAILED')),
-    total_tokens      INTEGER,
-    nlp_started_at    TIMESTAMPTZ,
-    nlp_ended_at      TIMESTAMPTZ,
-    llm_started_at    TIMESTAMPTZ,
-    llm_ended_at      TIMESTAMPTZ,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    document_id              TEXT PRIMARY KEY,
+    current_run_id           UUID NOT NULL,
+    status                   TEXT NOT NULL
+                             CHECK (status IN ('PENDING', 'EXTRACTING', 'CLASSIFYING', 'DONE', 'FAILED')),
+    total_tokens             INTEGER,
+    -- Chunking: API splits the body into N chunks, sends one Kafka message per
+    -- chunk. processed_chunk_indices is the per-chunk idempotency set: NLP
+    -- skips a redelivery if msg.chunk_index is already in the array, and
+    -- finalizes the NLP phase when its length reaches total_chunks. Both are
+    -- reset on every run-bump UPSERT.
+    total_chunks             INTEGER NOT NULL DEFAULT 0,
+    processed_chunk_indices  INTEGER[] NOT NULL DEFAULT '{}',
+    nlp_started_at           TIMESTAMPTZ,
+    nlp_ended_at             TIMESTAMPTZ,
+    llm_started_at           TIMESTAMPTZ,
+    llm_ended_at             TIMESTAMPTZ,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE tokens (
